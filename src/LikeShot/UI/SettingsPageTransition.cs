@@ -4,6 +4,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
+using System.Linq;
 using LikeShot.Capture;
 
 namespace LikeShot.UI;
@@ -226,6 +227,9 @@ public sealed partial class SettingsWindow
                 fromBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
                 fromBlur.Radius = 0;
             }
+            // 效果对象留在字典里复用，但页面本身先摘掉 Effect。
+            // 半径归零的 BlurEffect 仍然可能占着 WPF 的离屏表面，叠两个页面就很明显。
+            from.Effect = null;
             from.Visibility = Visibility.Collapsed;
         }
         if (to != null)
@@ -242,6 +246,7 @@ public sealed partial class SettingsWindow
                 toBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
                 toBlur.Radius = 0;
             }
+            to.Effect = null;
             Panel.SetZIndex(to, 0);
         }
 
@@ -260,10 +265,129 @@ public sealed partial class SettingsWindow
     /// <summary>离开历史页的收尾部分：等位移动画走完再摘缩略图，旧页面才不会在半路变成空白。</summary>
     private void OnPageLeaveEnd(int previous)
     {
-        if (previous != HistorySectionIndex) return;
-        SuspendHistoryThumbs();
-        ReleaseHistoryVisuals();
+        if (previous == HistorySectionIndex)
+        {
+            // 用户很快又点回历史页时，当前页还是它，不能把新铺的卡片当成旧页资源拆掉。
+            if (_currentSection == HistorySectionIndex) return;
+            SuspendHistoryThumbs();
+            ReleaseHistoryVisuals();
+            CaptureController.ScheduleSettle();
+            return;
+        }
+
+        // 普通设置页也拆掉。页面控件本身是字段，值会留着，下次点回来重建
+        // 只是一层壳；不拆的话「快捷键」页那棵树会一直挂在隐藏页上，
+        // 一进历史页就变成两页内存叠加。
+        ReleasePageVisual(previous);
         CaptureController.ScheduleSettle();
+    }
+
+    private void ReleasePageVisual(int index)
+    {
+        if (index < 0 || index >= _pages.Count || index == HistorySectionIndex) return;
+        // 连续点导航时，上一段过渡的收尾可能晚于新目标页的切换；当前页不能拆。
+        if (index == _currentSection || _pages[index].Visibility == Visibility.Visible) return;
+        if (_pages[index] is Border host)
+        {
+            // 页面里有些控件是字段，下次重建还要接着用；先把它们从旧树上摘下来，
+            // 再深拆页面，否则会把组合键框、档位按钮的内部子树一起清空。
+            DetachReusablePageControls();
+            DetachVisual(host.Child);
+            host.Child = null;
+            _builtSections.Remove(index);
+
+            // 页面都拆了，就别再让动画字典替它保管 Transform/Effect；
+            // 这两类 Freezable 会拖住渲染侧的缓存。下次点回来重新建。
+            var page = _pages[index];
+            _pageTranslations.Remove(page);
+            _pageBlurEffects.Remove(page);
+            page.RenderTransform = null;
+            page.Effect = null;
+        }
+    }
+
+    private void DetachReusablePageControls()
+    {
+        DetachFromParent(_chord);
+        DetachFromParent(_yieldNames);
+        DetachFromParent(_saveDir);
+        DetachFromParent(_fileName);
+        DetachFromParent(_chordHint);
+        DetachFromParent(_magnifier);
+        DetachFromParent(_copyAfterSave);
+        DetachFromParent(_autoStart);
+        DetachFromParent(_checkUpdates);
+        DetachFromParent(_format.Host);
+        DetachFromParent(_poll.Host);
+        DetachFromParent(_notches.Host);
+        DetachFromParent(_captureTheme.Host);
+        DetachFromParent(_aboutVersion);
+        DetachFromParent(_updateStatus);
+        DetachFromParent(_checkButton);
+        DetachFromParent(_installButton);
+        DetachFromParent(_releasePageButton);
+        DetachFromParent(_githubLink);
+    }
+
+    private static void DetachFromParent(FrameworkElement? control)
+    {
+        if (control?.Parent is Panel panel) panel.Children.Remove(control);
+        else if (control?.Parent is Decorator decorator && ReferenceEquals(decorator.Child, control)) decorator.Child = null;
+        else if (control?.Parent is ContentControl contentControl && ReferenceEquals(contentControl.Content, control)) contentControl.Content = null;
+        else if (control?.Parent is ContentPresenter presenter && ReferenceEquals(presenter.Content, control)) presenter.Content = null;
+    }
+
+    /// <summary>
+    /// 把一页的视觉树从父容器上摘干净。只把 host.Child 置空不够：
+    /// 输入框、下拉控件这些字段还保留着 Parent 指针，父面板会被反向拽住，
+    /// 下次重建时也会因为「已有逻辑父级」而抛异常。
+    /// </summary>
+    private static void DetachVisual(DependencyObject? node)
+    {
+        switch (node)
+        {
+            case null:
+                return;
+            case Border border:
+            {
+                var child = border.Child;
+                border.Child = null;
+                DetachVisual(child);
+                return;
+            }
+            case Panel panel:
+            {
+                var children = panel.Children.Cast<UIElement>().ToArray();
+                panel.Children.Clear();
+                foreach (var child in children) DetachVisual(child);
+                return;
+            }
+            case Decorator decorator:
+            {
+                var child = decorator.Child;
+                decorator.Child = null;
+                DetachVisual(child);
+                return;
+            }
+            case ContentControl contentControl:
+            {
+                if (contentControl.Content is DependencyObject content)
+                {
+                    contentControl.Content = null;
+                    DetachVisual(content);
+                }
+                return;
+            }
+            case TextBlock textBlock:
+                textBlock.Inlines.Clear();
+                return;
+            case Image image:
+                image.Source = null;
+                return;
+            case ItemsControl itemsControl:
+                itemsControl.ItemsSource = null;
+                return;
+        }
     }
 
     private void OnPageShown(int index)
@@ -274,14 +398,26 @@ public sealed partial class SettingsWindow
     private void OnWindowClosed()
     {
         if (_pageTransitionActive || _transitionFrom != null) FinishPageTransition(runCleanup: false);
+
+        // 关窗时也别把七页里已经建过的视觉树一起带进关闭后的 GC。
+        // 先把字段控件摘出来，再拆页面；窗口不会再打开，所以拆完不用管重建。
+        DetachReusablePageControls();
+        ReleaseHistoryVisuals();
         foreach (var page in _pages)
         {
+            if (page is Border host)
+            {
+                DetachVisual(host.Child);
+                host.Child = null;
+            }
             if (_pageBlurEffects.TryGetValue(page, out var blur))
             {
                 blur.BeginAnimation(BlurEffect.RadiusProperty, null);
                 page.Effect = null;
             }
+            page.RenderTransform = null;
         }
         _pageBlurEffects.Clear();
+        _pageTranslations.Clear();
     }
 }

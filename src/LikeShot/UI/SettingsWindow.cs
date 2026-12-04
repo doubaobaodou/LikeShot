@@ -393,10 +393,10 @@ public sealed partial class SettingsWindow : Window
     {
         if (index < 0 || index >= _pages.Count) return;
 
-        EnsurePageBuilt(index);
         int previous = _currentSection;
         if (previous == index)
         {
+            EnsurePageBuilt(index);
             UpdateNavSelection(index);
             if (_pageTransitionActive) FinishPageTransition(runCleanup: true);
             OnPageShown(index);
@@ -404,8 +404,10 @@ public sealed partial class SettingsWindow : Window
         }
 
         // 连续点导航时，先把上一段过渡收干净，再从当前页开始下一段。
+        // 先收尾再建目标页，避免目标页刚建好就被上一段过渡当成旧页拆掉。
         if (_pageTransitionActive) FinishPageTransition(runCleanup: true);
 
+        EnsurePageBuilt(index);
         _currentSection = index;
         UpdateNavSelection(index);
 
