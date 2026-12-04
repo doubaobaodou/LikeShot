@@ -21,7 +21,7 @@ public sealed partial class SettingsWindow
     private const int HistoryThumbBatch = 24;
     // 132 张卡片哪怕缩略图不挂，卡片自己的 Border/TextBlock/星标也是一整棵视觉树。
     // 先铺一屏多一点，滚到底再分批补，首屏和隐藏态都不再为看不见的条目付钱。
-    private const int HistoryRenderBatch = 30;
+    private const int HistoryRenderBatch = 8;
 
     private readonly TextBox _historySearch = new();
     private readonly PillGroup<string> _historySource = new(
@@ -327,14 +327,13 @@ public sealed partial class SettingsWindow
         _historyRefreshCount++;
 
         int seq = ++_historyLoadSeq;
-        // 先解视口附近的一批缩略图，剩下的滚到附近再解；
-        // 132 张一次性解到内存里，光是位图就能占几十 MB。
-        _ = LoadThumbsAsync(seq, shown.Take(Math.Min(HistoryThumbBatch, shown.Count)).ToList());
+        // 只预先解已经铺出来的卡片，别为还没铺的卡片提前解码。
+        _ = LoadThumbsAsync(seq, shown.Take(Math.Min(HistoryThumbBatch, _historyRenderedCount)).ToList());
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateHistoryThumbWindow));
         UpdateHistoryChrome(all);
     }
 
-    /// <summary>卡片分页铺：一次只建 30 张，滚到底或点「加载更多」再补下一批。</summary>
+    /// <summary>卡片分页铺：一次只建 8 张，滚到底或点「加载更多」再补下一批。</summary>
     private void RenderHistoryBatch()
     {
         if (_historyShown.Count == 0) return;
@@ -373,7 +372,7 @@ public sealed partial class SettingsWindow
                        _historyThumbs.Values.Any(image => image.Source == null);
         if (!missing) return;
         _ = LoadThumbsAsync(++_historyLoadSeq,
-            _historyShown.Take(Math.Min(HistoryThumbBatch, _historyShown.Count)).ToList());
+            _historyShown.Take(Math.Min(HistoryThumbBatch, _historyRenderedCount)).ToList());
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateHistoryThumbWindow));
     }
 
@@ -810,7 +809,11 @@ public sealed partial class SettingsWindow
 
         // 滚到接近底部就把下一批卡片铺出来，不逼用户去点「加载更多」；
         // 但只有真滚到那儿才付下一批卡片的钱。
-        if (e.ExtentHeight > 0 &&
+        // 只有用户真的往下滚才补下一批。页面初次布局、卡片批次变高时
+        // ScrollChanged 也会来一遍，那几种情况下 VerticalChange 是 0，
+        // 不挡掉就会在首屏一路把 132 张全铺出来，分批加载等于没做。
+        if (e.VerticalChange > 0 &&
+            e.ExtentHeight > 0 &&
             e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 160 &&
             _historyRenderedCount < _historyShown.Count)
         {
