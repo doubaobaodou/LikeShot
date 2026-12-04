@@ -157,6 +157,12 @@ public sealed class CaptureController
         dispatcher.InvokeAsync(Settle, System.Windows.Threading.DispatcherPriority.ContextIdle);
     }
 
+    /// <summary>
+    /// 启动后第一次还工作集：即使热键已经把截图层拉起来，也要还——启动时 JIT、
+    /// 配置和首帧渲染的页不该一直压在工作集里；截图层自己的大图后面再按收摊还。
+    /// </summary>
+    internal static void TrimWorkingSetForStartup() => TrimWorkingSet();
+
     private static void Settle()
     {
         // 截图层还开着（手快连截）就跳过——截屏进行中压堆只会白卡一下，等 Abort 再收。
