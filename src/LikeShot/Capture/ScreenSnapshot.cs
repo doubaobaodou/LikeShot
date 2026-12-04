@@ -13,13 +13,13 @@ namespace LikeShot.Capture;
 /// </summary>
 public sealed class ScreenSnapshot
 {
-    private ScreenSnapshot(WriteableBitmap image, Int32Rect virtualBounds)
+    private ScreenSnapshot(BitmapSource image, Int32Rect virtualBounds)
     {
         Image = image;
         VirtualBounds = virtualBounds;
     }
 
-    public WriteableBitmap Image { get; }
+    public BitmapSource Image { get; }
     public Int32Rect VirtualBounds { get; }
 
     public static ScreenSnapshot GrabVirtualDesktop()
@@ -57,18 +57,15 @@ public sealed class ScreenSnapshot
     /// <summary>
     /// 把任意一张位图包成一个「快照」。钉图窗复用整套标注/打码/导出机器，
     /// 靠的就是这个入口：它的虚拟边界就是图原本在屏幕上的位置。
+    /// 成品图已经是 32 位 BGRA/PBGRA 时直接共享同一份像素，不再复制一张全图；
+    /// 钉图时再复制一份，等于一张图同时占两份大对象堆。
     /// </summary>
     public static ScreenSnapshot FromBitmap(BitmapSource source, Int32Rect virtualBounds)
     {
-        int w = source.PixelWidth, h = source.PixelHeight;
-        int stride = w * 4;
-        byte[] pixels = new byte[stride * h];
-        var converted = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
-        converted.CopyPixels(pixels, stride, 0);
-
-        var image = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgra32, null);
-        image.WritePixels(new Int32Rect(0, 0, w, h), pixels, stride, 0);
-        image.Freeze();
+        BitmapSource image = source;
+        if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32)
+            image = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+        if (image.CanFreeze && !image.IsFrozen) image.Freeze();
         return new ScreenSnapshot(image, virtualBounds);
     }
 

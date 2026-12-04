@@ -144,6 +144,9 @@ public sealed class PinWindow : Window
     }
 
     public CaptureSession Session => _session;
+
+    /// <summary>自检用：钉图会话的快照应直接共享成品图，不能再复制一份全图。</summary>
+    internal bool SnapshotSharesImageForTest => ReferenceEquals(_image, _session.Snapshot.Image);
     public double BaseScale => _baseScale;
     public bool IsHovering => _hovering;
 

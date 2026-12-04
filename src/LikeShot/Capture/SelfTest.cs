@@ -427,6 +427,7 @@ public static class SelfTest
                 MakeTestImage(600, 400, Color.FromRgb(0xC0, 0x30, 0x30)),
                 new Int32Rect(primary.Bounds.X + 160, primary.Bounds.Y + 160, 600, 400), App.Config);
             pin.ShowPinned();
+            Expect("钉图会话直接共享成品图，不能再复制一份全图", pin.SnapshotSharesImageForTest);
             pin.Session.SetTool(ToolKind.Brush);
             pin.Session.PointerDown(new Point(primary.Bounds.X + 200, primary.Bounds.Y + 200), LeftOrRight.Left);
             pin.Session.PointerMove(new Point(primary.Bounds.X + 300, primary.Bounds.Y + 260));

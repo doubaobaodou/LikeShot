@@ -11,6 +11,8 @@ namespace LikeShot.Drawing;
 /// </summary>
 public sealed class MosaicSource
 {
+    // 打码缓存最多占多少像素内存：小选区留两档，大选区自动只留一档。
+    private const long MosaicCacheBudgetBytes = 24L * 1024 * 1024;
     private readonly ScreenSnapshot _snapshot;
     private readonly Int32Rect _region;
     private readonly Dictionary<(MosaicStyle, int), BitmapSource> _cache = new();
@@ -39,9 +41,12 @@ public sealed class MosaicSource
         bmp.WritePixels(new Int32Rect(0, 0, w, h), dst, w * 4, 0);
         bmp.Freeze();
         _cache[key] = bmp;
-        // 拖强度滑条每格都会进一张（全尺寸选区就是 25MB），只留最近两档，
-        // 别让一次拖动攒出几百 MB。
-        while (_cache.Count > 2)
+        // 拖强度滑条每格都会进一张（全尺寸选区就是 25MB）。缓存按总像素预算封顶：
+        // 小选区还能留两档方便来回对比，4K 这种大选区只留当前一张，
+        // 不然一次编辑就能同时压着两三张全尺寸位图。
+        int maxCached = (int)Math.Clamp(
+            MosaicCacheBudgetBytes / Math.Max(1L, (long)w * h * 4), 1, 2);
+        while (_cache.Count > maxCached)
         {
             var oldest = _cache.Keys.First(k => !k.Equals(key));
             _cache.Remove(oldest);
