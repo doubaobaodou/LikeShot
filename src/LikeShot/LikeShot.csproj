@@ -13,7 +13,7 @@
     <AssemblyName>LikeShot</AssemblyName>
     <RootNamespace>LikeShot</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.1.43</Version>
+    <Version>0.1.44</Version>
     <!-- UseWindowsForms 会把 WinForms 的 DPI 分析器一起带进来，它建议从 manifest 删 DPI 设置；
          WPF 的 PerMonitorV2 恰恰要写在 manifest 里，这条警告不适用于本项目。 -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
