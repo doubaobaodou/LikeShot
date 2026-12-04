@@ -463,9 +463,19 @@ public sealed class BadgeAnnotation(int number, Point center, Color color, int r
             Brushes.White,
             ctx.PixelsPerDip)
         {
+            // 只设 TextAlignment 不够：FormattedText 默认排版宽度就是文字本身宽度，
+            // 左边界还在圆心上，单数字会整体偏左。把排版宽度撑满圆直径，才是真正的居中。
+            MaxTextWidth = Radius * 2,
+            MaxTextHeight = Radius * 2,
             TextAlignment = TextAlignment.Center
         };
-        dc.DrawText(text, new Point(Center.X - Radius, Center.Y - text.Height / 2));
+        // “1”这种数字的字面本来就不在排版框正中，按排版框居中还是会偏。
+        // 取字形轮廓的包围盒来定绘制原点，才是视觉上的正中心。
+        var ink = text.BuildGeometry(new Point(0, 0)).Bounds;
+        var origin = new Point(
+            Center.X - ink.Left - ink.Width / 2,
+            Center.Y - ink.Top - ink.Height / 2);
+        dc.DrawText(text, origin);
     }
 
     public override Rect Bounds => new(Center.X - Radius, Center.Y - Radius, Radius * 2, Radius * 2);

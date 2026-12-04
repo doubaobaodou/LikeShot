@@ -179,6 +179,7 @@ public static class SelfTest
             log.AppendLine($"annotations={session.Layer.Items.Count} badges={session.Layer.NextBadgeNumber - 1}");
             ExpectSame("五种标注画完图层里的条数", session.Layer.Items.Count, 6);
             ExpectSame("序号角标发出去的号", session.Layer.NextBadgeNumber - 1, 1);
+            log.AppendLine(BadgeCenterCheck());
 
             var image = session.RenderResult();
             string outPath = Path.Combine(dir, "annotated.png");
@@ -1955,6 +1956,45 @@ public static class SelfTest
         using (var fs = File.Create(path)) enc.Save(fs);
         // 只报尺寸会放过「弹出来了但什么都没画」，所以把实心像素数也写进回执。
         return $"{w}x{h} 画到的像素={ink}{(ink < 500 ? "（几乎是空的，不对）" : "")}";
+    }
+
+    /// <summary>
+    /// 序号笔的白字要落在圆牌正中。以前 TextAlignment=Center 没有配排版宽度，
+    /// 单数字会从圆心往右排；这里直接数白色像素的包围盒，不靠肉眼。
+    /// </summary>
+    private static string BadgeCenterCheck()
+    {
+        var sb = new StringBuilder();
+        foreach (int number in new[] { 1, 8, 12 })
+        {
+            const int size = 220, center = size / 2, radius = 48;
+            var badge = new BadgeAnnotation(number, new Point(center, center),
+                Color.FromRgb(0x20, 0x20, 0x20), radius);
+            var bmp = RenderSurface.ToBitmap(size, size, dc =>
+                badge.Draw(dc, new RenderContext(null!, 1, new Int32Rect(0, 0, size, size))));
+
+            int stride = size * 4;
+            var pixels = new byte[stride * size];
+            bmp.CopyPixels(pixels, stride, 0);
+            int minX = size, minY = size, maxX = -1, maxY = -1;
+            for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++)
+            {
+                int i = y * stride + x * 4;
+                if (pixels[i] <= 180 || pixels[i + 1] <= 180 || pixels[i + 2] <= 180) continue;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+
+            double cx = maxX >= 0 ? (minX + maxX) / 2.0 : -1;
+            double cy = maxY >= 0 ? (minY + maxY) / 2.0 : -1;
+            sb.AppendLine($"序号 {number}：白字包围盒=({minX},{minY})-({maxX},{maxY}) 中心=({cx:0.0},{cy:0.0})");
+            Expect($"序号 {number} 的白字要水平居中（实得 {cx:0.0}，圆心 {center}）", Math.Abs(cx - center) <= 2);
+            Expect($"序号 {number} 的白字要垂直居中（实得 {cy:0.0}，圆心 {center}）", Math.Abs(cy - center) <= 2.5);
+        }
+        return sb.ToString().TrimEnd();
     }
 
     private static int OpaquePixels(RenderTargetBitmap rtb)
