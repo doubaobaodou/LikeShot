@@ -85,6 +85,11 @@ public sealed class CaptureOverlay : Window
     public Display DisplayInfo => _display;
     public double Scale => _display.Scale;
 
+    /// <summary>自检用：工具栏此刻可不可见、落在哪儿、多宽多高。</summary>
+    internal Visibility ToolbarVisibilityForTest => _toolbar.Visibility;
+    internal Point ToolbarPositionForTest => new(Canvas.GetLeft(_toolbar), Canvas.GetTop(_toolbar));
+    internal Size ToolbarSizeForTest => new(_toolbar.NaturalWidth, _toolbar.NaturalHeight);
+
     public void FinishSetup()
     {
         Title = "LikeShot 截图";
@@ -111,18 +116,68 @@ public sealed class CaptureOverlay : Window
             physical.Width / _display.Scale,
             physical.Height / _display.Scale);
 
+    /// <summary>
+    /// 工具栏归不归这一层。归属不再靠「锚点落在本屏」判断——选区被拖出屏幕左侧/底侧时，
+    /// 下方锚点整个落在桌面外，所有覆盖层都会判「不归我」，工具栏就整条消失了。
+    /// 现在先看下方锚点落在哪台屏，落空就按「选区在哪台屏上可见面积最大」定归属。
+    /// </summary>
     public bool OwnsToolbarAnchor =>
-        _display.Contains((int)ToolbarAnchor().X, (int)ToolbarAnchor().Y);
+        _session.HasSelection &&
+        ToolbarHostFor(_session.FinalRect(), _session.Displays) is { } host &&
+        host.Index == _display.Index;
 
-    private Point ToolbarAnchor()
+    internal static Display? ToolbarHostFor(Int32Rect selection, IReadOnlyList<Display> displays)
     {
-        var s = _session.FinalRect();
-        var below = new Point(s.X, s.Y + s.Height + 10);
-        // 选区贴着屏幕底边时锚点会落到桌面外，改取选区内部的下沿点——
-        // 工具栏跟着塞进选区里，而不是整条消失。
-        bool belowOnScreen = _session.Displays.Any(d =>
-            d.Contains((int)below.X, (int)below.Y));
-        return belowOnScreen ? below : new Point(s.X, s.Y + s.Height - 1);
+        var below = new Point(selection.X, selection.Y + selection.Height + 10);
+        foreach (var d in displays)
+            // 下方锚点落在这台屏、且选区在这台屏上真的露着，才把工具栏交给它。
+            // 只认锚点不认交集的话，选区贴着上屏底边时，锚点会掉进下屏那一条缝里，
+            // 工具栏跟着被派到一块根本看不见选区的屏上，等于又消失了。
+            if (d.Contains((int)below.X, (int)below.Y) && Intersect(selection, d.Bounds).Width > 0)
+                return d;
+
+        // 下方没地方：取可见面积最大的那台显示器。两边都用同一份矩形算，
+        // 各层得出来的赢家必然只有一个，不会两台屏同时挂一条工具栏。
+        Display? best = null;
+        long bestArea = 0;
+        foreach (var d in displays)
+        {
+            var visible = Intersect(selection, d.Bounds);
+            long area = (long)visible.Width * visible.Height;
+            if (area > bestArea) { bestArea = area; best = d; }
+        }
+        return best;
+    }
+
+    /// <summary>选区落在本屏里的那一段；整块都在屏外时返回空矩形。</summary>
+    private Int32Rect VisibleSelection() => Intersect(_session.FinalRect(), _display.Bounds);
+
+    internal static Int32Rect Intersect(Int32Rect a, Int32Rect b)
+    {
+        int left = Math.Max(a.X, b.X), top = Math.Max(a.Y, b.Y);
+        int right = Math.Min(a.Right(), b.Right()), bottom = Math.Min(a.Bottom(), b.Bottom());
+        return right <= left || bottom <= top
+            ? Int32Rect.Empty
+            : new Int32Rect(left, top, right - left, bottom - top);
+    }
+
+    /// <summary>
+    /// 工具栏落位：下方 → 上方 → 压进可见选区底边内侧，最后一档再夹回屏内。
+    /// 入参是「可见那一段」，所以选区一半在屏外时照样能算出屏内的合法位置。
+    /// internal 供自检直测，不用开真窗口。
+    /// </summary>
+    internal static Rect ToolbarPlacement(Rect visibleDip, Size toolbar, Size screen)
+    {
+        double left = Math.Clamp(visibleDip.Right - toolbar.Width, 4,
+            Math.Max(4, screen.Width - toolbar.Width - 4));
+        double maxTop = Math.Max(4, screen.Height - toolbar.Height - 4);
+        double below = visibleDip.Bottom + 10;
+        double above = visibleDip.Top - toolbar.Height - 8;
+        double inside = visibleDip.Bottom - 1 - toolbar.Height - 8;
+        double top = below + toolbar.Height <= screen.Height - 4 ? below
+            : above >= 4 ? above
+            : Math.Clamp(inside, 4, maxTop);
+        return new Rect(left, Math.Clamp(top, 4, maxTop), toolbar.Width, toolbar.Height);
     }
 
     private void OnSessionChanged()
@@ -218,12 +273,22 @@ public sealed class CaptureOverlay : Window
         _propRadiusValue.Text = _session.CornerRadiusDp.ToString();
         _propShadow.IsChecked = _session.DropShadow;
 
-        var dip = _display.ToDip(sel.X, sel.Y);
+        // 按可见那一段落位：选区被拖出屏幕左边/底边时，整块选区的坐标会把属性条带到屏外。
+        var visible = VisibleSelection();
+        if (visible.Width <= 0 || visible.Height <= 0) { _propBar.Visibility = Visibility.Collapsed; return; }
+        var dip = _display.ToDip(visible.X, visible.Y);
+        double screenW = _display.Bounds.Width / _display.Scale;
+        double screenH = _display.Bounds.Height / _display.Scale;
         _propBar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         double w = _propBar.DesiredSize.Width, h = _propBar.DesiredSize.Height;
-        double left = Math.Clamp(dip.X, 4, Math.Max(4, _display.Bounds.Width / _display.Scale - w - 4));
+        double left = Math.Clamp(dip.X, 4, Math.Max(4, screenW - w - 4));
         double top = dip.Y - h - 8;
-        if (top < 2) top = dip.Y + 8;
+        if (top < 4) top = dip.Y + 8;
+        // 工具栏在上方那一档会和属性条抢同一个位置：属性条再往上让一层。
+        double toolbarTop = Canvas.GetTop(_toolbar);
+        if (_toolbar.Visibility == Visibility.Visible && toolbarTop + _toolbar.NaturalHeight <= dip.Y)
+            top = Math.Min(top, toolbarTop - h - 6);
+        top = Math.Clamp(top, 4, Math.Max(4, screenH - h - 4));
         Canvas.SetLeft(_propBar, left);
         Canvas.SetTop(_propBar, top);
         _propBar.Visibility = Visibility.Visible;
@@ -270,30 +335,26 @@ public sealed class CaptureOverlay : Window
 
     private void PositionToolbar()
     {
-        if (!_session.HasSelection || !_display.Contains((int)ToolbarAnchor().X, (int)ToolbarAnchor().Y))
+        var visible = VisibleSelection();
+        if (!_session.HasSelection || visible.Width <= 0 || visible.Height <= 0 || !OwnsToolbarAnchor)
         {
             _toolbar.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var s = _session.FinalRect();
-        double w = _toolbar.NaturalWidth, h = _toolbar.NaturalHeight;
         double scale = _display.Scale;
-        // QQ 口径：工具栏右缘对齐选区右缘（选区贴屏幕右边时夹回屏内），不是左对齐。
-        double left = Math.Clamp((s.X + s.Width - _display.Bounds.X) / scale - w, 4,
-            Math.Max(4, _display.Bounds.Width / scale - w - 4));
-        double maxTop = _display.Bounds.Height / scale - h - 4;
-
-        // 三个落点依次挑：选区下方 → 选区上方 → 选区内部贴下沿（贴底选区的兜底）。
-        double belowTop = (s.Y + s.Height + 10 - _display.Bounds.Y) / scale;
-        double aboveTop = (s.Y - _display.Bounds.Y) / scale - h - 8;
-        double insideTop = (s.Y + s.Height - 1 - _display.Bounds.Y) / scale - h - 8;
-        double top = belowTop + h <= maxTop ? belowTop
-            : aboveTop >= 4 ? aboveTop
-            : Math.Max(4, insideTop);
-
-        Canvas.SetLeft(_toolbar, left);
-        Canvas.SetTop(_toolbar, top);
+        var screen = new Size(_display.Bounds.Width / scale, _display.Bounds.Height / scale);
+        var visibleDip = new Rect(
+            (visible.X - _display.Bounds.X) / scale,
+            (visible.Y - _display.Bounds.Y) / scale,
+            visible.Width / scale,
+            visible.Height / scale);
+        // 先让它可见再量：Collapsed 状态下 Measure 会给 0，按 0 宽算出来的落点
+        // 会偏出一整个工具栏的宽度，要等下一次鼠标移动才修正。
+        _toolbar.Visibility = Visibility.Visible;
+        var place = ToolbarPlacement(visibleDip, new Size(_toolbar.NaturalWidth, _toolbar.NaturalHeight), screen);
+        Canvas.SetLeft(_toolbar, place.X);
+        Canvas.SetTop(_toolbar, place.Y);
         _toolbar.Visibility = Visibility.Visible;
     }
 
@@ -399,9 +460,14 @@ public sealed class CaptureOverlay : Window
         int handle = _session.HitHandle(physical);
         if (handle >= 0) { Cursor = ResizeCursor(handle); return; }
 
-        if (!_session.Inside(physical)) { Cursor = Cursors.Cross; return; }
+        // 选区外是死区：已有选区时点外面什么也不会发生（要重选走右键菜单），
+        // 再挂十字只会让人以为还能拉一个新框。箭头才是实话。
+        if (!_session.Inside(physical)) { Cursor = Cursors.Arrow; return; }
         Cursor = Cursors.SizeAll;
     }
+
+    /// <summary>自检用：直接试某个物理坐标该出什么光标，不用真的挪鼠标。</summary>
+    internal void UpdateCursorForTest(Point physical) => UpdateCursor(physical);
 
     private static Cursor ResizeCursor(int handle) => handle switch
     {
@@ -559,7 +625,7 @@ public sealed class CaptureOverlay : Window
             else if (session.HoverWindow is { } hover)
             {
                 DrawDimOutside(dc, full, new RectangleGeometry(RectFrom(hover)));
-                DrawWindowSuggestion(dc, hover, scale);
+                DrawWindowSuggestion(dc, hover, scale, display);
             }
             else
             {
@@ -582,7 +648,7 @@ public sealed class CaptureOverlay : Window
                     session.Layer.DrawAll(dc, new RenderContext(mosaics, scale, mosaics.Region));
                     dc.Pop();
                 }
-                DrawSelectionChrome(dc, session, scale, keep);
+                DrawSelectionChrome(dc, session, scale, keep, display);
                 SelectionChrome.Draw(dc, session, scale);
             }
 
@@ -601,13 +667,32 @@ public sealed class CaptureOverlay : Window
             dc.DrawGeometry(Theme.Brush(Theme.DimOutside), null, dim);
         }
 
-        private static void DrawWindowSuggestion(DrawingContext dc, Int32Rect hover, double scale)
+        private static void DrawWindowSuggestion(DrawingContext dc, Int32Rect hover, double scale, Display display)
         {
             var pen = new Pen(Theme.Brush(Theme.Accent), Math.Max(1, 2 * scale));
-            dc.DrawRectangle(null, pen, RectFrom(hover));
+            // 建议框贴着窗口外沿画；整屏建议（桌面、任务栏、全屏应用）时外沿正好落在屏幕边缘，
+            // 线会被屏幕裁掉，看着像「什么都没选中」。往里收 2 个 DIP，整屏时也能看见一圈框。
+            var rect = RectFrom(hover);
+            double inset = Math.Max(1, 2 * scale);
+            if (rect.Width > inset * 2 && rect.Height > inset * 2)
+                rect.Inflate(-inset, -inset);
+            dc.DrawRectangle(null, pen, rect);
+
+            // 只有一圈线，整屏建议和普通桌面背景几乎融在一起；加一枚尺寸签，
+            // 桌面、任务栏上也能一眼看出「已经框住整块屏幕，单击就能锁定」。
+            bool wholeDisplay = hover.X == display.Bounds.X && hover.Y == display.Bounds.Y &&
+                                hover.Width == display.Bounds.Width && hover.Height == display.Bounds.Height;
+            string label = wholeDisplay
+                ? $"整屏 {hover.Width} × {hover.Height}"
+                : $"{hover.Width} × {hover.Height}";
+            var text = Text(dc, label, 12 * scale, Theme.LoupeText, scale);
+            double labelW = text.Width + 10 * scale, labelH = text.Height + 4 * scale;
+            double lx = rect.X + 6 * scale, ly = rect.Y + 6 * scale;
+            dc.DrawRectangle(Theme.Brush(Theme.LoupeBackground), null, new Rect(lx, ly, labelW, labelH));
+            dc.DrawText(text, new Point(lx + 5 * scale, ly + 2 * scale));
         }
 
-        private static void DrawSelectionChrome(DrawingContext dc, CaptureSession session, double scale, Int32Rect sel)
+        private static void DrawSelectionChrome(DrawingContext dc, CaptureSession session, double scale, Int32Rect sel, Display display)
         {
             var rect = RectFrom(sel);
             var pen = new Pen(Theme.Brush(Theme.SelectionBorder), Math.Max(1, 1 * scale));
@@ -627,13 +712,18 @@ public sealed class CaptureOverlay : Window
                 dc.DrawRectangle(Theme.Brush(Theme.HandleFill), pen,
                     new Rect(p.X - hs / 2, p.Y - hs / 2, hs, hs));
 
-            // 尺寸标签贴在选区左上角外侧，放不下就贴内侧。
+            // 尺寸标签贴在选区左上角外侧，放不下就贴内侧；选框拖出屏幕时再夹回本屏，
+            // 不然整块标签跟着负坐标跑到桌面外，只剩半截「411 ×」挂在边上。
             string label = $"{sel.Width} × {sel.Height}";
             var text = Text(dc, label, 12 * scale, Theme.LoupeText, scale);
-            double lx = rect.X, ly = rect.Y - text.Height - 4 * scale;
-            if (ly < 0) ly = rect.Y + 2 * scale;
-            dc.DrawRectangle(Theme.Brush(Theme.LoupeBackground), null,
-                new Rect(lx, ly, text.Width + 10 * scale, text.Height + 4 * scale));
+            double labelW = text.Width + 10 * scale, labelH = text.Height + 4 * scale;
+            double lx = rect.X, ly = rect.Y - labelH - 4 * scale;
+            if (ly < display.Bounds.Y) ly = rect.Y + 2 * scale;
+            double minX = display.Bounds.X + 4 * scale;
+            double minY = display.Bounds.Y + 4 * scale;
+            lx = Math.Clamp(lx, minX, Math.Max(minX, display.Bounds.X + display.Bounds.Width - labelW - 4 * scale));
+            ly = Math.Clamp(ly, minY, Math.Max(minY, display.Bounds.Y + display.Bounds.Height - labelH - 4 * scale));
+            dc.DrawRectangle(Theme.Brush(Theme.LoupeBackground), null, new Rect(lx, ly, labelW, labelH));
             dc.DrawText(text, new Point(lx + 5 * scale, ly + 2 * scale));
         }
 

@@ -145,10 +145,12 @@ public sealed class TrayIcon : IDisposable
 
     private void OpenFolder() => FolderActions.OpenFolder(_config.SaveDirectory);
 
-    public void NotifySaved(string path)
+    public void NotifySaved(string path, bool copied)
     {
         _balloonIsUpdate = false;
-        _icon.ShowBalloonTip(1200, "截图已保存", Path.GetFileName(path), WF.ToolTipIcon.Info);
+        string fileName = Path.GetFileName(path);
+        _icon.ShowBalloonTip(1500, "截图已保存",
+            copied ? $"已复制到剪贴板\n{fileName}" : fileName, WF.ToolTipIcon.Info);
     }
 
     /// <summary>界面已经关掉、没地方挂回执的失败才走气泡；能挂在截图层里的失败别用这条。</summary>

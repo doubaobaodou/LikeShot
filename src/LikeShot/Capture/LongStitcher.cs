@@ -24,11 +24,26 @@ public sealed class LongStitcher
     public const int MaxHeight = 30000;
     private const int MinVotes = 8;
 
+    /// <summary>
+    /// 画布只按这块预算走：30000 行是硬顶，但 4K 宽下 30000 行就是 460MB，
+    /// 再叠一份出图位图直接翻倍。所以高度先按内存预算算，宽度越大能拼的越短。
+    /// 256MB 时 1080p 宽能拼满 30000 行，4K 宽只到 17476 行——到顶会提示，不是静默截断。
+    /// </summary>
+    private const long CanvasBudgetBytes = 256L * 1024 * 1024;
+
+    /// <summary>这个宽度下画布最多多少行：内存预算与 30000 行硬顶取小。</summary>
+    public static int MaxHeightFor(int width)
+    {
+        long rowBytes = Math.Max(1, width) * 4L;
+        return (int)Math.Min(MaxHeight, Math.Max(1024, CanvasBudgetBytes / rowBytes));
+    }
+
     private byte[] _buffer;
     private long[] _rowHash = [];
     private int _height;
     private readonly int _width;
     private readonly int _stride;
+    private readonly int _maxHeight;
     private long[] _previous = [];
     private int _offset;
     private int _footer;
@@ -50,8 +65,9 @@ public sealed class LongStitcher
         if (firstStride != firstRect.Width * 4) throw new ArgumentException("帧步长必须等于宽×4", nameof(firstStride));
         _width = firstRect.Width;
         _stride = _width * 4;
+        _maxHeight = MaxHeightFor(_width);
         _reservedFooter = Math.Clamp(reservedFooterRows, 0, firstRect.Height / 2);
-        int capacity = Math.Min(MaxHeight, Math.Max(firstRect.Height * 8, 2048));
+        int capacity = Math.Min(_maxHeight, Math.Max(firstRect.Height * 8, 2048));
         _buffer = new byte[capacity * _stride];
         _rowHash = new long[capacity];
 
@@ -64,7 +80,10 @@ public sealed class LongStitcher
     public int Width => _width;
     public int Height => _height;
     public int Stride => _stride;
-    public bool IsFull => _height >= MaxHeight;
+
+    /// <summary>这一宽度下能拼到的最大高度（内存预算与 30000 硬顶取小）。</summary>
+    public int HeightLimit => _maxHeight;
+    public bool IsFull => _height >= _maxHeight;
 
     /// <summary>帧底整段预留掉的行数（自家工具栏/预览压在选区底边）；0 表示没预留。</summary>
     public int ReservedFooter => _footer;
@@ -213,7 +232,7 @@ public sealed class LongStitcher
 
     private int AppendRows(byte[] frame, int frameStride, int fromRow, int toRow)
     {
-        int rows = Math.Min(toRow - fromRow, MaxHeight - _height);
+        int rows = Math.Min(toRow - fromRow, _maxHeight - _height);
         if (rows <= 0) return 0;
 
         EnsureCapacity(_height + rows);
@@ -232,7 +251,7 @@ public sealed class LongStitcher
     private void EnsureCapacity(int rows)
     {
         if (rows <= _rowHash.Length) return;
-        int capacity = Math.Min(MaxHeight, Math.Max(rows, _rowHash.Length * 2));
+        int capacity = Math.Min(_maxHeight, Math.Max(rows, _rowHash.Length * 2));
         var next = new byte[capacity * _stride];
         Buffer.BlockCopy(_buffer, 0, next, 0, _height * _stride);
         _buffer = next;

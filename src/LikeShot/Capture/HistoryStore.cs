@@ -151,7 +151,7 @@ public sealed class HistoryStore
                 PruneLocked(App.Config.HistoryLimit);
                 SaveIndex();
                 Log.Write($"历史入库 {id} {entry.Width}x{entry.Height} {bytes}B 来源={source}");
-                Changed?.Invoke();
+                RaiseChanged();
                 return entry;
             }
         }
@@ -168,19 +168,45 @@ public sealed class HistoryStore
 
     /// <summary>
     /// 出口点完就该收摊，不该为一次 PNG 编码卡住那一下。所以入库排在出图之前发起，
-    /// 但真正写盘放到空闲优先级：截图层已经关了，鼠标键盘都不等它。
+    /// 但真正写盘放到线程池：截图层已经关了，鼠标键盘都不等它。
+    /// 以前排在 ContextIdle 仍然是在 UI 线程上跑编码——一张 30000 行的长图能冻住托盘和设置窗。
     /// </summary>
     public void AddLater(BitmapSource image, string source)
     {
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher == null) { Add(image, source); return; }
         // 入库跑完，一轮出图的垃圾才算真正产生完（编码缓冲、缩略图都是这里才分配的），
         // 所以跟在后面再排一次同优先级的收尾：压大对象堆 + 把工作集还回去。
-        dispatcher.InvokeAsync(() =>
+        _pendingWrite = System.Threading.Tasks.Task.Run(() =>
         {
             Add(image, source);
-            CaptureController.SettleAfterHistoryWrite();
-        }, System.Windows.Threading.DispatcherPriority.ContextIdle);
+            if (dispatcher != null)
+                dispatcher.InvokeAsync(CaptureController.SettleAfterHistoryWrite,
+                    System.Windows.Threading.DispatcherPriority.ContextIdle);
+            else
+                CaptureController.SettleAfterHistoryWrite();
+        });
+    }
+
+    /// <summary>最近一次后台入库。自检要等它写完才能对账。</summary>
+    private static System.Threading.Tasks.Task _pendingWrite = System.Threading.Tasks.Task.CompletedTask;
+
+    /// <summary>自检用：等后台入库真正写完；超时只记日志，不把自检卡死。</summary>
+    internal static void WaitForPendingWriteForTest(TimeSpan? timeout = null)
+    {
+        try { _pendingWrite.Wait(timeout ?? TimeSpan.FromSeconds(10)); }
+        catch (Exception ex) { Log.Error("等待后台入库失败", ex); }
+    }
+
+    /// <summary>库变了。入库/淘汰在后台线程，事件要回 UI 线程发，界面不用自己防跨线程。</summary>
+    private void RaiseChanged()
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(() => Changed?.Invoke());
+            return;
+        }
+        Changed?.Invoke();
     }
 
     private static void WriteThumb(BitmapSource image, string path)
@@ -205,7 +231,7 @@ public sealed class HistoryStore
             int before = _items.Count;
             PruneLocked(limit);
             if (before != _items.Count) SaveIndex();
-            Changed?.Invoke();
+            RaiseChanged();
             return before - _items.Count;
         }
     }
@@ -249,7 +275,7 @@ public sealed class HistoryStore
             if (index < 0) return false;
             _items[index] = _items[index] with { Favorite = favorite };
             SaveIndex();
-            Changed?.Invoke();
+            RaiseChanged();
             return true;
         }
     }
@@ -266,7 +292,7 @@ public sealed class HistoryStore
                 DeleteLocked(e);
                 removed++;
             }
-            if (removed > 0) { SaveIndex(); Changed?.Invoke(); }
+            if (removed > 0) { SaveIndex(); RaiseChanged(); }
             return removed;
         }
     }
@@ -280,7 +306,7 @@ public sealed class HistoryStore
             var doomed = _items.Where(e => includeFavorites || !e.Favorite).ToArray();
             foreach (var e in doomed) DeleteLocked(e);
             SaveIndex();
-            Changed?.Invoke();
+            RaiseChanged();
             return doomed.Length;
         }
     }

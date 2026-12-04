@@ -92,6 +92,35 @@ internal static class Win32
     [DllImport("user32.dll")]
     public static extern bool SetCursorPos(int x, int y);
 
+    public const int IDC_ARROW = 32512;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CURSORINFO
+    {
+        public int cbSize;
+        public int flags;
+        public nint hCursor;
+        public POINT ptScreenPos;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetCursorInfo(ref CURSORINFO info);
+
+    [DllImport("user32.dll")]
+    public static extern nint LoadCursor(nint hInstance, nint cursorName);
+
+    /// <summary>
+    /// 让系统重新问一遍鼠标底下那个窗口要什么光标。
+    /// 同一个坐标再 SetCursorPos 一次不会产生 WM_SETCURSOR——窗口销毁后光标就一直是旧样子，
+    /// 截图层的十字挂在桌面上就是这么来的。先挪 1px 再挪回来：肉眼看不出，但足够触发重算。
+    /// </summary>
+    public static void RefreshCursor()
+    {
+        if (!GetCursorPos(out var p)) return;
+        SetCursorPos(p.X + 1, p.Y);
+        SetCursorPos(p.X, p.Y);
+    }
+
     [DllImport("user32.dll")]
     public static extern bool EnumDisplayMonitors(nint hdc, nint clip, MonitorEnumProc proc, nint data);
 
@@ -234,6 +263,15 @@ internal static class Win32
 
     [DllImport("user32.dll")]
     public static extern nint WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll")]
+    public static extern int SetWindowRgn(nint hWnd, nint hRgn, bool bRedraw);
+
+    [DllImport("gdi32.dll")]
+    public static extern nint CreateRectRgn(int left, int top, int right, int bottom);
+
+    [DllImport("gdi32.dll")]
+    public static extern bool DeleteObject(nint hObject);
 
     [DllImport("user32.dll")]
     public static extern bool PostMessage(nint hWnd, uint msg, nint wParam, nint lParam);

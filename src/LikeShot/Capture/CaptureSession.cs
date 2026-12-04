@@ -26,6 +26,10 @@ public sealed class CaptureSession
         Layer = new AnnotationLayer();
         Cursor = CurrentPhysicalCursor();
         Color = Theme.DefaultAnnotationColor;
+        // 截图层弹出来时先按光标落点亮出建议框：光标在普通窗口上就框那扇窗，
+        // 在桌面/任务栏这种没有窗口的空处就框住当前显示器。以前桌面点没有窗口，
+        // 要等鼠标动一下才什么都没有；现在一进来就能看到桌面整块被选中。
+        HoverWindow = SnapAt(Cursor);
     }
 
     public ScreenSnapshot Snapshot { get; }
@@ -34,6 +38,12 @@ public sealed class CaptureSession
 
     public CapturePhase Phase { get; private set; } = CapturePhase.Choosing;
     public Int32Rect Selection { get; private set; }
+
+    /// <summary>
+    /// 这一次框选是从哪个物理点起手的。长截图用它挑「用户想截的那扇窗」：
+    /// 满屏拉框时选区中心可能落在压在下层的另一扇窗上，起点才是用户真正下笔的地方。
+    /// </summary>
+    public Point SelectionAnchor { get; private set; }
     public List<Point>? PolygonPoints { get; private set; }
     public Int32Rect? HoverWindow { get; private set; }
     public Point Cursor { get; private set; }
@@ -164,6 +174,7 @@ public sealed class CaptureSession
     public void UseFullSelection()
     {
         Selection = Snapshot.VirtualBounds;
+        SelectionAnchor = new Point(Selection.X + Selection.Width / 2.0, Selection.Y + Selection.Height / 2.0);
         Phase = CapturePhase.Selected;
         RebuildMosaics();
     }
@@ -175,6 +186,7 @@ public sealed class CaptureSession
     public void SelectRect(Int32Rect rect)
     {
         Selection = rect;
+        SelectionAnchor = new Point(rect.X + rect.Width / 2.0, rect.Y + rect.Height / 2.0);
         PolygonPoints = null;
         Phase = CapturePhase.Selected;
         Selected = null;
@@ -187,6 +199,24 @@ public sealed class CaptureSession
         Win32.GetCursorPos(out var p);
         return new Point(p.X, p.Y);
     }
+
+    /// <summary>
+    /// 光标下可吸附的区域：优先整扇窗口；桌面、任务栏或没有可吸附窗口的空处，
+    /// 退回归属显示器整块。这样「在桌面上按截图」也能直接框住桌面，
+    /// 不会因为 Progman/WorkerW 被 WindowSnap 忽略而什么都不选。
+    /// </summary>
+    private Int32Rect? SnapAt(Point physical) =>
+        WindowSnap.AtPoint((int)physical.X, (int)physical.Y) ?? DesktopRectAt(physical);
+
+    private Int32Rect? DesktopRectAt(Point physical)
+    {
+        foreach (var display in Displays)
+            if (display.Contains((int)physical.X, (int)physical.Y))
+                return display.Bounds;
+        return null;
+    }
+
+    internal Int32Rect? DesktopRectAtForTest(Point physical) => DesktopRectAt(physical);
 
     public Int32Rect FinalRect() => PolygonPoints is { Count: >= 3 }
         ? BoundingBox(PolygonPoints)
@@ -238,6 +268,7 @@ public sealed class CaptureSession
             }
             PolygonPoints = [physical];
             _polygonSeed = physical;
+            SelectionAnchor = physical;
             _drag = DragMode.Polygon;
             Phase = CapturePhase.Selected;
             Selection = new Int32Rect((int)physical.X, (int)physical.Y, 1, 1);
@@ -310,10 +341,11 @@ public sealed class CaptureSession
         // （PointerUp 的 NewRect 兜底不变：没拖远就继续吸附回窗口）。
         if (Phase == CapturePhase.Choosing)
         {
-            var snapped = WindowSnap.AtPoint((int)physical.X, (int)physical.Y);
+            var snapped = SnapAt(physical);
             if (snapped is { } snapRect && snapRect.Width >= MinSelection && snapRect.Height >= MinSelection)
             {
                 Selection = snapRect;
+                SelectionAnchor = physical;
                 Phase = CapturePhase.Selected;
                 _dragStart = physical;
                 PolygonPoints = null;
@@ -324,6 +356,7 @@ public sealed class CaptureSession
         }
 
         _dragStart = physical;
+        SelectionAnchor = physical;
         _drag = DragMode.NewRect;
         PolygonPoints = null;
         Selection = new Int32Rect((int)physical.X, (int)physical.Y, 1, 1);
@@ -381,7 +414,7 @@ public sealed class CaptureSession
             default:
                 if (Phase == CapturePhase.Choosing)
                 {
-                    var snapped = WindowSnap.AtPoint((int)physical.X, (int)physical.Y);
+                    var snapped = SnapAt(physical);
                     if (!snapped.Equals(HoverWindow)) HoverWindow = snapped;
                 }
                 break;
@@ -410,7 +443,7 @@ public sealed class CaptureSession
             case DragMode.NewRect:
                 Selection = RectFrom(_dragStart, physical);
                 if (Selection.Width < MinSelection || Selection.Height < MinSelection)
-                    Selection = WindowSnap.AtPoint((int)physical.X, (int)physical.Y) ?? Selection;
+                    Selection = SnapAt(physical) ?? Selection;
                 HoverWindow = null;
                 RebuildMosaics();
                 break;

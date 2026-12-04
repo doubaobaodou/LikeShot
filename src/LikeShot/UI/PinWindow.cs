@@ -569,11 +569,16 @@ public sealed class PinWindow : Window
             return;
         }
         if (saved == null) return;   // 点了取消，没有什么要说
-        _toolbar.ShowStatus($"已保存到 {System.IO.Path.GetFileName(saved)}", bad: false);
         if (App.Config.CopyAfterSave)
         {
             var copyError = Exporter.TryCopyImage(image);
-            if (copyError != null) _toolbar.ShowStatus($"文件存好了，但没能顺带复制：{copyError}", true);
+            _toolbar.ShowStatus(copyError == null
+                ? $"已保存并复制到剪贴板：{System.IO.Path.GetFileName(saved)}"
+                : $"已保存，但未能复制：{copyError}", copyError != null);
+        }
+        else
+        {
+            _toolbar.ShowStatus($"已保存到 {System.IO.Path.GetFileName(saved)}", bad: false);
         }
     }
 

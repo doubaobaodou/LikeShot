@@ -18,6 +18,16 @@ jobs:
       - name: Build
         run: dotnet build src/LikeShot/LikeShot.csproj -c Release -v minimal
 
+      - name: Self test
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $exe = "src/LikeShot/bin/Release/net8.0-windows/LikeShot.exe"
+          & $exe --selftest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe --selftest --historytest
+          exit $LASTEXITCODE
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:

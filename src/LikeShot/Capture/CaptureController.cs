@@ -89,16 +89,25 @@ public sealed class CaptureController
 
         foreach (var overlay in _overlays)
         {
+            // 收层前先把自家光标改回箭头：窗口销毁时系统不会主动重算光标，
+            // 鼠标正压在截图层上时，十字就会一直挂在桌面上。
+            try { overlay.Cursor = System.Windows.Input.Cursors.Arrow; } catch { /* 已经在关 */ }
             try { overlay.Close(); } catch { /* 已经关掉了就算成功 */ }
         }
         _overlays = [];
 
         // 层关掉时鼠标多半正压在我们窗口上：Win32 的规矩是窗口被销毁时系统不主动
         // 重算光标，截图层的十字就一直挂在屏幕上，要等下一次鼠标移动才恢复。
-        // 把光标原地推一下（挪到它现在就在的坐标），系统就会对现在压着的窗口
-        // 重新问一遍光标，当场变回箭头。
-        if (LikeShot.Native.Win32.GetCursorPos(out var cursor))
-            LikeShot.Native.Win32.SetCursorPos(cursor.X, cursor.Y);
+        // 先当场推一下，再排到空闲队列补一次——Close() 之后窗口句柄可能还没真正销毁，
+        // 第一次推可能推在正在死的窗口上，系统又问回十字。
+        LikeShot.Native.Win32.RefreshCursor();
+        try
+        {
+            _app.Dispatcher.BeginInvoke(
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+                new Action(LikeShot.Native.Win32.RefreshCursor));
+        }
+        catch { /* 程序正在退出，调度器不收活就算了 */ }
 
         if (_session != null)
         {
@@ -206,12 +215,21 @@ public sealed class CaptureController
                 }
                 if (saved == null) return;   // 用户自己取消：没有结果要报，回到编辑态等着
                 Abort();
+                bool copied = false;
+                string? saveCopyError = null;
                 if (App.Config.CopyAfterSave)
                 {
-                    var afterSaveCopy = Exporter.TryCopyImage(image);
-                    if (afterSaveCopy != null) NotifyProblem("没能顺带复制", $"{afterSaveCopy}；文件已经存好了");
+                    saveCopyError = Exporter.TryCopyImage(image);
+                    if (saveCopyError != null)
+                        Log.Write($"保存→复制失败：{saveCopyError}");
+                    else
+                    {
+                        copied = true;
+                        Log.Write("保存→复制：成功");
+                    }
                 }
-                NotifySaved(saved);
+                if (saveCopyError == null) NotifySaved(saved, copied);
+                else NotifyProblem("已保存，但未能复制", $"{saveCopyError}；文件已经存好了");
                 break;
 
             case CopyMode.Pin:
@@ -271,7 +289,7 @@ public sealed class CaptureController
 
     internal LongCaptureRunner? RunnerForTest => _longRunner;
 
-    public void NotifySaved(string path) => _savedNotify?.Invoke(path);
+    public void NotifySaved(string path, bool copied = false) => _savedNotify?.Invoke(path, copied);
 
     /// <summary>截图层已经关掉、界面上没地方挂回执的那类失败，走托盘气泡。</summary>
     public void NotifyProblem(string title, string message)
@@ -280,10 +298,10 @@ public sealed class CaptureController
         _problemNotify?.Invoke(title, message);
     }
 
-    private Action<string>? _savedNotify;
+    private Action<string, bool>? _savedNotify;
     private Action<string, string>? _problemNotify;
 
-    public void SetNotifier(Action<string> saved, Action<string, string> problem)
+    public void SetNotifier(Action<string, bool> saved, Action<string, string> problem)
     {
         _savedNotify = saved;
         _problemNotify = problem;

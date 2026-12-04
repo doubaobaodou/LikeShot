@@ -188,9 +188,10 @@ public sealed class ScreenSnapshot
                 _buffer = new byte[w * 4 * h];
             }
 
-            IntPtr hdc = _graphics.GetHdc();
+            var graphics = _graphics ?? throw new InvalidOperationException("抓屏画布没建起来");
+            IntPtr hdc = graphics.GetHdc();
             Win32.BitBltFromScreen(hdc, physicalRect.X, physicalRect.Y, w, h);
-            _graphics.ReleaseHdc(hdc);
+            graphics.ReleaseHdc(hdc);
 
             var data = _bitmap.LockBits(new System.Drawing.Rectangle(0, 0, w, h),
                 System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);

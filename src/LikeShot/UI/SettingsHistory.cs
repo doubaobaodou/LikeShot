@@ -22,11 +22,11 @@ public sealed partial class SettingsWindow
     private readonly PillGroup<string> _historySource = new(
         ["全部", "截图", "长截图", "钉图", "再标注"],
         ["全部", "截图", "长截图", "钉图", "再标注"],
-        ["库里所有成品", "框选出来的截图", "滚动拼接的长图", "从钉图窗完成的", "从历史里再标注的"]);
+        ["全部历史记录", "框选截取的图片", "滚动拼接的长图", "从钉图窗口保存的", "从历史记录中再次标注的"]);
     private readonly CheckBox _historyFavoritesOnly = Check();
     private readonly PillGroup<int> _historyLimit = new(
         [50, 200, 500], ["50 张", "200 张", "500 张"],
-        ["最多留 50 张，收藏的不算", "最多留 200 张，收藏的不算", "最多留 500 张，收藏的不算"]);
+        ["最多保留 50 张，收藏项不计入保留数量", "最多保留 200 张，收藏项不计入保留数量", "最多保留 500 张，收藏项不计入保留数量"]);
 
     private readonly WrapPanel _historyGrid = new();
     private readonly TextBlock _historyCount = new();
@@ -62,13 +62,13 @@ public sealed partial class SettingsWindow
             FontWeight = FontWeights.SemiBold,
             Foreground = Theme.Brush(SettingsTheme.TextPrimary)
         };
-        var openDir = StandardButton("打开历史目录");
+        var openDir = StandardButton("打开历史文件夹");
         openDir.Click += (_, _) =>
         {
             var error = FolderActions.OpenFolder(HistoryStore.Shared.Root);
-            _status.Text = error == null ? "已在资源管理器里打开历史目录" : $"目录打不开：{error}";
+            _status.Text = error == null ? "已在文件资源管理器中打开历史文件夹" : $"无法打开文件夹：{error}";
         };
-        var clear = StandardButton("清空历史");
+        var clear = StandardButton("清空历史记录");
         clear.Click += (_, _) => ClearHistory();
 
         var titleButtons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
@@ -87,7 +87,7 @@ public sealed partial class SettingsWindow
         _historySearch.Style = FieldStyle();
         _historySearch.Width = 200;
         _historySearch.ContextMenu = MenuCard.TextMenu(_historySearch);
-        _historySearch.ToolTip = "按日期、尺寸或来源里的字找，例如 11-06 或 3200";
+        _historySearch.ToolTip = "按日期、尺寸或来源搜索，例如 11-06 或 3200";
         _historySearch.TextChanged += (_, _) => RefreshHistory();
         _historySource.Changed += RefreshHistory;
         _historyFavoritesOnly.Checked += (_, _) => RefreshHistory();
@@ -157,8 +157,8 @@ public sealed partial class SettingsWindow
     private static FrameworkElement HistoryEmptyNote(int total) => new TextBlock
     {
         Text = total == 0
-            ? "还没有历史截图。每张完成的截图都会自动存一份在这儿——复制或保存万一失败，从这儿找回。"
-            : $"库里一共 {total} 张，但没有符合当前条件的。清空搜索、来源换回「全部」、取消「只看收藏」就都在了。",
+            ? "暂无历史截图。完成的截图会自动保存在此处；如果复制或保存失败，可从这里找回。"
+            : $"历史记录共 {total} 张，但没有符合当前筛选条件的结果。请清空搜索、将来源切换为「全部」，或取消「只看收藏」。",
         FontSize = 12.5,
         Foreground = Theme.Brush(SettingsTheme.TextSecondary),
         Margin = new Thickness(2, 6, 2, 6),
@@ -260,7 +260,7 @@ public sealed partial class SettingsWindow
         // 入库失败只在真失败时占一行，平时不地方占。
         if (store.LastError is string error)
         {
-            _historyWarning.Text = $"最近有一张图没能存进历史：{error}（截图本身没丢，可以另存一份）";
+            _historyWarning.Text = $"最近有一张图片未能保存到历史记录：{error}。截图本身未丢失，可另存为文件。";
             _historyWarning.Visibility = Visibility.Visible;
         }
         else _historyWarning.Visibility = Visibility.Collapsed;
@@ -295,7 +295,7 @@ public sealed partial class SettingsWindow
             ClipToBounds = true,
             Child = image,
             Cursor = Cursors.Hand,
-            ToolTip = "双击＝丢回截图层接着标注；点一下＝选中，Ctrl+点＝多选"
+            ToolTip = "双击：重新标注；单击：选择；Ctrl+单击：多选"
         };
         thumb.MouseLeftButtonUp += (_, ev) =>
         {
@@ -315,7 +315,7 @@ public sealed partial class SettingsWindow
             Background = Theme.Brush(Color.FromArgb(0xD9, 0xFF, 0xFF, 0xFF)),
             BorderThickness = new Thickness(0),
             Cursor = Cursors.Hand,
-            ToolTip = e.Favorite ? "取消收藏" : "收藏（不参与自动清理）",
+            ToolTip = e.Favorite ? "取消收藏" : "收藏（不受保留数量限制）",
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 2, 2, 0)
@@ -403,16 +403,16 @@ public sealed partial class SettingsWindow
         menu.Items.Add(MenuCard.Item("folder", "打开所在文件夹", () =>
         {
             var error = FolderActions.Reveal(path);
-            if (error != null) _status.Text = $"打不开：{error}";
+            if (error != null) _status.Text = $"无法打开：{error}";
         }));
         menu.Items.Add(MenuCard.Item("copy", "复制文件路径", () =>
         {
             var error = Exporter.TrySetText(path);
-            _status.Text = error == null ? "路径已复制到剪贴板" : $"路径没复制上：{error}";
+            _status.Text = error == null ? "路径已复制到剪贴板" : $"无法复制路径：{error}";
         }));
         menu.Items.Add(MenuCard.Sep());
         menu.Items.Add(MenuCard.Item(e.Favorite ? "star-fill" : "star",
-            e.Favorite ? "取消收藏" : "收藏这张", () => ToggleFavorite(e)));
+            e.Favorite ? "取消收藏" : "收藏此截图", () => ToggleFavorite(e)));
         return menu;
     }
 
@@ -422,11 +422,11 @@ public sealed partial class SettingsWindow
         bool on = !e.Favorite;
         if (!HistoryStore.Shared.SetFavorite(e.Id, on))
         {
-            _status.Text = "这张已经不在库里了";
+            _status.Text = "该截图已不在历史记录中。";
             RefreshHistory();
             return;
         }
-        _status.Text = on ? "已收藏这张，它不参与自动清理" : "已取消收藏，它会跟着一起淘汰";
+        _status.Text = on ? "已收藏，收藏项不受保留数量限制。" : "已取消收藏，将按保留数量自动清理。";
     }
 
     private Button IconAction(string iconKey, string tooltip, Action action, bool danger = false)
@@ -475,29 +475,29 @@ public sealed partial class SettingsWindow
     {
         int n = HistoryStore.Shared.Remove(_historySelected.ToArray());
         _historySelected.Clear();
-        _status.Text = n > 0 ? $"已删除 {n} 张" : "一张都没删掉：文件可能被别的程序占着";
+        _status.Text = n > 0 ? $"已删除 {n} 张。" : "未能删除任何文件，文件可能正被其他程序占用。";
     }
 
     private void FavoriteSelected()
     {
         int n = _historySelected.Count(id => HistoryStore.Shared.SetFavorite(id, true));
-        _status.Text = n > 0 ? $"已收藏 {n} 张，它们不参与自动清理" : "没收藏成";
+        _status.Text = n > 0 ? $"已收藏 {n} 张，收藏项不受保留数量限制。" : "收藏失败。";
     }
 
     private void ClearHistory()
     {
         var store = HistoryStore.Shared;
         var all = store.Entries;
-        if (all.Count == 0) { _status.Text = "历史里本来就没有图"; return; }
+        if (all.Count == 0) { _status.Text = "历史记录为空。"; return; }
         int favorites = all.Count(e => e.Favorite);
-        string scope = favorites > 0 ? $"里面有 {favorites} 张是收藏的，也会一起删掉" : "删掉之后找不回来";
-        var answer = MessageBox.Show(this, $"要清空历史截图吗？共 {all.Count} 张，{scope}。",
-            "清空历史截图", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+        string scope = favorites > 0 ? $"其中 {favorites} 张为收藏项，也会一并删除" : "删除后无法恢复";
+        var answer = MessageBox.Show(this, $"确定要清空历史记录吗？共 {all.Count} 张，{scope}。",
+            "清空历史记录", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
         if (answer != MessageBoxResult.Yes) return;
 
         _historySelected.Clear();
         int removed = store.Clear(includeFavorites: true);
-        _status.Text = $"已清空 {removed} 张";
+        _status.Text = $"已清空 {removed} 张。";
     }
 
     // ---------- 单条动作 ----------
@@ -507,7 +507,7 @@ public sealed partial class SettingsWindow
         var image = HistoryStore.Shared.LoadFull(e);
         if (image == null)
         {
-            _status.Text = "这张图的文件已经不在库里了，列表已经把它去掉";
+            _status.Text = "该文件已不在历史记录中，列表已更新。";
             RefreshHistory();
         }
         return image;
@@ -517,7 +517,7 @@ public sealed partial class SettingsWindow
     {
         if (LoadForAction(e) is not BitmapSource image) return;
         var error = Exporter.TryCopyImage(image);
-        _status.Text = error == null ? $"已复制 {e.Width}×{e.Height} 到剪贴板" : $"复制失败：{error}";
+        _status.Text = error == null ? $"已复制 {e.Width}×{e.Height} 到剪贴板。" : $"复制失败：{error}";
     }
 
     private void HistoryPin(HistoryEntry e)
@@ -525,11 +525,11 @@ public sealed partial class SettingsWindow
         if (LoadForAction(e) is not BitmapSource image) return;
         if (Application.Current is not App app || app.Controller is not CaptureController controller)
         {
-            _status.Text = "截图模块还没起来，钉不了";
+            _status.Text = "截图模块尚未就绪，无法钉到桌面。";
             return;
         }
         controller.PinFromHistory(image);
-        _status.Text = "已钉到桌面上";
+        _status.Text = "已钉到桌面。";
     }
 
     private void HistoryReplay(HistoryEntry e)
@@ -537,12 +537,12 @@ public sealed partial class SettingsWindow
         if (LoadForAction(e) is not BitmapSource image) return;
         if (Application.Current is not App app || app.Controller is not CaptureController controller)
         {
-            _status.Text = "截图模块还没起来，再标注开不了";
+            _status.Text = "截图模块尚未就绪，无法重新标注。";
             return;
         }
         if (controller.IsActive)
         {
-            _status.Text = "截图层已经开着了，先把它收掉再回来标注";
+            _status.Text = "截图界面已打开，请先关闭后再重新标注。";
             return;
         }
         // 截图层是全屏置顶的，把这扇窗最小化；标完之后从任务栏点回来还是这张列表。
@@ -555,7 +555,7 @@ public sealed partial class SettingsWindow
         if (LoadForAction(e) is not BitmapSource image) return;
         var path = Exporter.SaveDialog(image, App.Config, out var error);
         _status.Text = error != null ? $"保存失败：{error}"
-            : path == null ? "没存，对话框取消了"
+            : path == null ? "已取消保存。"
             : $"已另存为 {path}";
     }
 

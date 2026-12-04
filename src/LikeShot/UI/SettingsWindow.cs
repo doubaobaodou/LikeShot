@@ -40,13 +40,13 @@ public sealed partial class SettingsWindow : Window
         VerticalAlignment = VerticalAlignment.Center
     };
     private readonly PillGroup<string> _format = new(
-        ["png", "jpg", "bmp"], ["PNG", "JPG", "BMP"], ["存成无损 PNG", "体积小一些，适合照片", "兼容性最好，体积最大"]);
+        ["png", "jpg", "bmp"], ["PNG", "JPG", "BMP"], ["无损画质，适合截图与文字", "文件较小，适合照片", "兼容性好，文件较大"]);
     private readonly PillGroup<int> _poll = new(
-        [120, 220, 350], ["快", "标准", "慢"], ["每 0.12 秒抓一帧", "每 0.22 秒抓一帧", "每 0.35 秒抓一帧"]);
+        [120, 220, 350], ["快", "标准", "慢"], ["每 0.12 秒截取一帧", "每 0.22 秒截取一帧", "每 0.35 秒截取一帧"]);
     private readonly PillGroup<int> _notches = new(
-        [1, 2, 3], ["1 格", "2 格", "3 格"], ["每帧推 1 格滚轮", "每帧推 2 格滚轮", "每帧推 3 格滚轮"]);
+        [1, 2, 3], ["1 格", "2 格", "3 格"], ["每帧滚动 1 格", "每帧滚动 2 格", "每帧滚动 3 格"]);
     private readonly PillGroup<string> _captureTheme = new(
-        ["dark", "light"], ["深色", "浅色"], ["和 QQ 一样的深色工具栏", "白色工具栏，亮色环境下看得清"]);
+        ["dark", "light"], ["深色", "浅色"], ["深色工具栏，适合大多数场景", "浅色工具栏，适合明亮环境"]);
 
     private readonly List<NavItem> _navItems = [];
     private readonly List<FrameworkElement> _pages = [];
@@ -135,7 +135,7 @@ public sealed partial class SettingsWindow : Window
 
         RefreshChordHint();
         RefreshFileName();
-        _status.Text = "已应用";
+        _status.Text = "";
     }
 
     /// <summary>读控件 → 写配置 → 落盘 → 重载热键。热键非法时什么都不改，只在提示里说。</summary>
@@ -149,7 +149,7 @@ public sealed partial class SettingsWindow : Window
         catch (FormatException ex)
         {
             ShowChordError(ex.Message);
-            _status.Text = "热键没设好，这次没应用";
+            _status.Text = "快捷键格式不正确，本次未应用";
             return false;
         }
 
@@ -181,7 +181,7 @@ public sealed partial class SettingsWindow : Window
         if (saveError != null)
         {
             // 生效了但没记住——这两件事必须分开说，合成一句「失败」会让人以为白点了。
-            _status.Text = $"改动已生效，但没能记住：{saveError}（下次启动会回到旧设置）";
+            _status.Text = $"设置已生效，但保存失败：{saveError}。下次启动时将恢复为之前的设置。";
             Log.Write($"设置应用：已生效，写盘失败 {saveError}");
             return false;
         }
@@ -192,8 +192,8 @@ public sealed partial class SettingsWindow : Window
                   $"放大镜={_config.ShowMagnifier} 存后复制={_config.CopyAfterSave} 配色={_config.CaptureUiTheme} " +
                   $"自启={_config.RunOnStartup} 历史留={_config.HistoryLimit}张 自动检查更新={_config.CheckForUpdates} 顺手删掉={pruned}张");
         _status.Text = pruned > 0
-            ? $"已应用 {DateTime.Now:HH:mm:ss}，并按新的保留数量删掉 {pruned} 张最旧的"
-            : $"已应用 {DateTime.Now:HH:mm:ss}";
+            ? $"设置已应用（{DateTime.Now:HH:mm:ss}），并已按新的保留数量清理 {pruned} 张最旧的截图。"
+            : $"设置已应用（{DateTime.Now:HH:mm:ss}）。";
         return true;
     }
 
@@ -224,7 +224,7 @@ public sealed partial class SettingsWindow : Window
 
     private void PickFolder()
     {
-        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选保存目录" };
+        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择截图保存目录" };
         try
         {
             if (System.IO.Directory.Exists(_saveDir.Text.Trim())) dialog.InitialDirectory = _saveDir.Text.Trim();
@@ -241,8 +241,8 @@ public sealed partial class SettingsWindow : Window
         var name = Exporter.SuggestedFileName(_format.Selected);
         var dir = _saveDir.Text.Trim();
         _fileName.Text = dir.Length == 0
-            ? $"下次存为：{name}（目录没填，会用系统默认位置）"
-            : $"下次存为：{System.IO.Path.Combine(dir, name)}";
+            ? $"保存位置：{name}（未指定目录时使用系统默认位置）"
+            : $"保存位置：{System.IO.Path.Combine(dir, name)}";
     }
 
     private void RefreshChordHint()
@@ -270,7 +270,7 @@ public sealed partial class SettingsWindow : Window
         _chordHint.Foreground = Theme.Brush(SettingsTheme.Bad);
     }
 
-    private void MarkDirty() => _status.Text = "有改动没应用";
+    private void MarkDirty() => _status.Text = "有未应用的更改";
 
     private static List<string> SplitNames(string text) =>
         text.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -285,9 +285,9 @@ public sealed partial class SettingsWindow : Window
         // 历史截图那页自己带滚动区和常驻筛选条，所以不再套外层 ScrollViewer。
         var sections = new (string Title, string Glyph, Func<UIElement> Build, bool WrapScroll)[]
         {
-            ("截图热键", "\uE765", BuildHotkeyPage, true),
+            ("截图快捷键", "\uE765", BuildHotkeyPage, true),
             ("保存", "\uE74E", BuildSavePage, true),
-            ("截图时", "\uE722", BuildCapturePage, true),
+            ("截图界面", "\uE722", BuildCapturePage, true),
             ("长截图", "\uE81E", BuildLongPage, true),
             ("历史截图", "\uE823", BuildHistoryPage, false),
             ("启动", "\uE7E8", BuildStartupPage, true),
@@ -387,7 +387,7 @@ public sealed partial class SettingsWindow : Window
 
     private UIElement BuildHotkeyPage()
     {
-        var restore = StandardButton("恢复默认");
+        var restore = StandardButton("恢复默认快捷键");
         restore.Click += (_, _) =>
         {
             _chord.Text = "Ctrl+Alt+A";
@@ -401,50 +401,50 @@ public sealed partial class SettingsWindow : Window
         chordRow.Children.Add(restore);
 
         var hotkeyCard = Card(
-            Row("热键", Desc("点一下输入框，直接把组合键按出来"), chordRow),
+            Row("截图快捷键", Desc("点击输入框后，直接按下新的组合键"), chordRow),
             HintRow(_chordHint));
 
-        var yieldCard = Card(Row("让位名单",
-            Desc("名单里的进程在跑时，上面的热键先让给它。进程名不带 .exe，逗号分开，例如 QQ, Tim"),
-            FieldBox(_yieldNames, "进程名之间用逗号分开，例如 QQ, Tim")));
+        var yieldCard = Card(Row("快捷键冲突时优先让给",
+            Desc("以下程序运行时，将优先由它们响应快捷键。填写进程名（不含 .exe），多个名称用英文逗号分隔，例如 QQ, Tim"),
+            FieldBox(_yieldNames, "多个进程名用英文逗号分隔，例如 QQ, Tim")));
 
-        return Page("截图热键", hotkeyCard, yieldCard);
+        return Page("截图快捷键", hotkeyCard, yieldCard);
     }
 
     private UIElement BuildSavePage()
     {
-        var browse = StandardButton("浏览…");
+        var browse = StandardButton("选择文件夹…");
         browse.Click += (_, _) => PickFolder();
 
         var dirRow = new StackPanel { Orientation = Orientation.Horizontal };
-        dirRow.Children.Add(FieldBox(_saveDir, "截图存到哪个目录"));
+        dirRow.Children.Add(FieldBox(_saveDir, "选择截图保存目录"));
         dirRow.Children.Add(new Border { Width = 6 });
         dirRow.Children.Add(browse);
 
         var card = Card(
-            Row("保存目录", Desc("截图保存的位置"), dirRow),
+            Row("保存目录", Desc("设置截图的默认保存位置"), dirRow),
             Sep(),
             Row("图片格式", _fileName, _format.Host));
 
         return Page("保存", card);
     }
 
-    private UIElement BuildCapturePage() => Page("截图时", Card(
-        Row("显示放大镜", Desc("选区时显示尺寸和像素颜色"), _magnifier),
+    private UIElement BuildCapturePage() => Page("截图界面", Card(
+        Row("显示放大镜", Desc("框选时显示选区尺寸与像素颜色"), _magnifier),
         Sep(),
-        Row("保存后复制", Desc("保存文件后同时复制一份到剪贴板"), _copyAfterSave),
+        Row("保存后复制到剪贴板", Desc("保存图片时同时复制到剪贴板"), _copyAfterSave),
         Sep(),
-        Row("界面配色", Desc("截图时的工具栏、放大镜用深色还是浅色"), _captureTheme.Host)));
+        Row("界面配色", Desc("设置截图工具栏与放大镜的配色"), _captureTheme.Host)));
 
     private UIElement BuildLongPage() => Page("长截图",
         Card(
-            Row("抓取间隔", Desc("自动滚动时每隔多久抓一帧"), _poll.Host),
+            Row("截取间隔", Desc("自动滚动时，每隔多久截取一帧"), _poll.Host),
             Sep(),
-            Row("每次滚动", Desc("每抓一帧推几格滚轮"), _notches.Host)),
-        Caption("页面滚得快就把间隔调短、每次多滚几格；两个旋钮各管一件事。"));
+            Row("每次滚动", Desc("每帧滚动的滚轮格数"), _notches.Host)),
+        Caption("如果页面滚动较快，可缩短截取间隔或增加每次滚动的格数。这两项分别控制截取频率与滚动距离。"));
 
     private UIElement BuildStartupPage() => Page("启动", Card(
-        Row("开机自动启动", Desc("登录 Windows 后自动运行 LikeShot"), _autoStart)));
+        Row("开机自动启动", Desc("登录 Windows 后自动启动 LikeShot"), _autoStart)));
 
     private UIElement BuildAboutPage()
     {
@@ -459,7 +459,7 @@ public sealed partial class SettingsWindow : Window
             Foreground = Theme.Brush(SettingsTheme.TextPrimary)
         });
         identity.Children.Add(_aboutVersion);
-        _githubLink = LinkButton("GitHub 仓库");
+        _githubLink = LinkButton("GitHub 项目主页");
         _githubLink.Tag = Shell.UpdateChecker.RepoUrl;
         _githubLink.Margin = new Thickness(0, 6, 0, 0);
         _githubLink.Click += (_, _) => Shell.UpdateChecker.OpenRepoPage();
@@ -496,7 +496,7 @@ public sealed partial class SettingsWindow : Window
         _installButton.Click += (_, _) => _ = DownloadAndInstallAsync();
         _installButton.Visibility = Visibility.Collapsed;
 
-        _releasePageButton = StandardButton("打开下载页");
+        _releasePageButton = StandardButton("前往下载页");
         _releasePageButton.Click += (_, _) => App.Updates?.OpenReleasePage();
         _releasePageButton.Visibility = Visibility.Collapsed;
 
@@ -510,10 +510,10 @@ public sealed partial class SettingsWindow : Window
         var updateCard = Card(
             Row("软件更新", _updateStatus, actions),
             Sep(),
-            Row("自动检查更新", Desc("启动时和之后每 6 小时去 GitHub 看一眼有没有新版"), _checkUpdates));
+            Row("自动检查更新", Desc("启动时检查更新，此后每 6 小时检查一次"), _checkUpdates));
 
         return Page("关于", identityCard, updateCard,
-            Caption("开源项目，源码和历代版本都在 GitHub 上。"));
+            Caption("LikeShot 是开源项目，源代码与历史版本均可在 GitHub 获取。"));
     }
 
     /// <summary>把更新检测的状态翻成「下一步点哪」：状态挂在按钮旁边，不报字段。</summary>
@@ -523,7 +523,7 @@ public sealed partial class SettingsWindow : Window
         var updates = App.Updates;
         if (updates == null)
         {
-            _updateStatus.Text = "更新检测没在跑";
+            _updateStatus.Text = "更新服务未启动";
             _checkButton.IsEnabled = false;
             return;
         }
@@ -553,11 +553,11 @@ public sealed partial class SettingsWindow : Window
                 _updateStatus.Foreground = Theme.Brush(SettingsTheme.Accent);
                 break;
             case Shell.UpdateChecker.State.Failed:
-                _updateStatus.Text = $"没查成：{updates.Error}。点「检查更新」重试";
+                _updateStatus.Text = $"检查失败：{updates.Error}。请点击「检查更新」重试。";
                 _updateStatus.Foreground = Theme.Brush(SettingsTheme.Warn);
                 break;
             default:
-                _updateStatus.Text = "点「检查更新」看看有没有新版本";
+                _updateStatus.Text = "点击「检查更新」获取最新版本信息";
                 _updateStatus.Foreground = Theme.Brush(SettingsTheme.TextSecondary);
                 break;
         }
@@ -586,7 +586,7 @@ public sealed partial class SettingsWindow : Window
             }
             else
             {
-                _updateStatus.Text = "安装程序已启动，按向导走完就是新版本";
+                _updateStatus.Text = "安装程序已启动，请按向导完成安装。";
                 _updateStatus.Foreground = Theme.Brush(SettingsTheme.Good);
                 _installButton.Content = "下载并安装";
             }
@@ -1000,7 +1000,7 @@ internal sealed class ChordBox : Border
         LostKeyboardFocus += (_, _) => EndCapture();
         PreviewKeyDown += OnKeyDown;
         _text.Text = _committed;
-        _cue.Text = "点一下可改";
+        _cue.Text = "点击修改";
     }
 
     public string Text
@@ -1010,7 +1010,7 @@ internal sealed class ChordBox : Border
         {
             _committed = value;
             _text.Text = value;
-            _cue.Text = _capturing ? "按下组合键…（Esc 取消）" : "点一下可改";
+            _cue.Text = _capturing ? "请按下组合键…（Esc 取消）" : "点击修改";
         }
     }
 
@@ -1018,7 +1018,7 @@ internal sealed class ChordBox : Border
     {
         _capturing = true;
         BorderBrush = Theme.Brush(SettingsTheme.Accent);
-        _cue.Text = "按下组合键…（Esc 取消）";
+        _cue.Text = "请按下组合键…（Esc 取消）";
     }
 
     private void EndCapture()
@@ -1026,7 +1026,7 @@ internal sealed class ChordBox : Border
         _capturing = false;
         BorderBrush = Theme.Brush(SettingsTheme.ControlBorder);
         _text.Text = _committed;
-        _cue.Text = "点一下可改";
+        _cue.Text = "点击修改";
     }
 
     private void OnKeyDown(object sender, KeyEventArgs e)
@@ -1051,14 +1051,14 @@ internal sealed class ChordBox : Border
                 or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin)
         {
             var pending = ModifiersText(Keyboard.Modifiers);
-            _text.Text = pending.Length == 0 ? "按下组合键…" : pending + " + …";
+            _text.Text = pending.Length == 0 ? "请按下组合键…" : pending + " + …";
             e.Handled = true;
             return;
         }
 
         if (Keyboard.Modifiers == ModifierKeys.None)
         {
-            _text.Text = "至少要带一个修饰键";
+            _text.Text = "快捷键必须包含至少一个修饰键";
             e.Handled = true;
             return;
         }
@@ -1067,7 +1067,7 @@ internal sealed class ChordBox : Border
         var prefix = ModifiersText(Keyboard.Modifiers);
         if (main == null || prefix.Length == 0)
         {
-            _text.Text = "这个键不支持，换一个";
+            _text.Text = "该按键不支持，请更换";
             e.Handled = true;
             return;
         }

@@ -91,6 +91,7 @@ public static class SelfTest
             var displays = Display.All();
             log.AppendLine($"displays={displays.Count} " +
                           string.Join(" | ", displays.Select(d => $"{d.DeviceName} {d.Bounds.Width}x{d.Bounds.Height} @{d.Scale:0.##}{(d.IsPrimary ? " primary" : "")}")));
+            ProbeToolbarPlacement(log);
 
             controller.BeginCapture();
             var session = controller.SessionForTest;
@@ -98,6 +99,16 @@ public static class SelfTest
 
             var d0 = displays.First(x => x.IsPrimary) ?? displays[0];
             int ox = d0.Bounds.X + 120, oy = d0.Bounds.Y + 120;
+
+            // 桌面兜底：桌面上没有可吸附的窗口时，选区应落到光标所在显示器，
+            // 而不是留一个空框（以前 Progman/WorkerW 被忽略，桌面上什么都不选）。
+            var monitorHit = session.DesktopRectAtForTest(new Point(d0.Bounds.X + 4, d0.Bounds.Y + 4));
+            log.AppendLine($"桌面兜底：屏幕={d0.Bounds.Width}x{d0.Bounds.Height} 命中={(monitorHit is { } mh ? $"{mh.Width}x{mh.Height}@{mh.X},{mh.Y}" : "null")}");
+            Expect("桌面空点要兜底到光标所在显示器",
+                monitorHit is { } desk && desk.X == d0.Bounds.X && desk.Y == d0.Bounds.Y &&
+                desk.Width == d0.Bounds.Width && desk.Height == d0.Bounds.Height);
+            Expect("屏幕外的点不许兜底成显示器", session.DesktopRectAtForTest(
+                new Point(d0.Bounds.Right() + 20, d0.Bounds.Y + 4)) == null);
 
             // 1) 框选：按下-拖动-松开
             session.PointerDown(new Point(ox, oy), LeftOrRight.Left);
@@ -347,7 +358,8 @@ public static class SelfTest
                 s2.PointerUp(new Point(ox + 200, oy + 140));
                 s2.Finish(CopyMode.Pin);
             }
-            FlushIdle();   // 入库排在 ContextIdle，等消息泵转到那一级才真落盘
+            HistoryStore.WaitForPendingWriteForTest();   // 入库在线程池，先等它写完
+            FlushIdle();   // 收摊排在 ContextIdle，等消息泵转到那一级才真跑
             var newest = store.Entries.FirstOrDefault();
             log.AppendLine($"完成截图入库：新增={store.Entries.Count - entriesBefore} " +
                            $"最新={(newest?.Source)}{(newest == null ? "" : $" {newest.Width}x{newest.Height}")} " +
@@ -451,6 +463,78 @@ public static class SelfTest
 
             // 11) 更新检测：tag 解析、版本比较、release JSON 解析。不联网，纯函数直接打。
             log.AppendLine(UpdateCheckProbe());
+
+            // 12) 选框拖出屏幕左侧和底侧，工具栏不能跟着消失（0.1.32）。
+            //     纯矩形探针管算法，这一条管真实链路：会话 → 覆盖层 → 工具栏落位。
+            controller.BeginCapture();
+            var s5 = controller.SessionForTest;
+            if (s5 == null) Expect("拖出屏外回归：截图会话没起来", false);
+            else
+            {
+                var dd = displays.FirstOrDefault(x => x.IsPrimary) ?? displays[0];
+                s5.SelectRect(new Int32Rect(dd.Bounds.X - 120, dd.Bounds.Y + 100,
+                    420, dd.Bounds.Height - 20));
+                var ov = controller.OverlaysForTest.First(o => o.DisplayInfo.Index == dd.Index);
+                var pos = ov.ToolbarPositionForTest;
+                var size = ov.ToolbarSizeForTest;
+                double screenW = dd.Bounds.Width / dd.Scale, screenH = dd.Bounds.Height / dd.Scale;
+                bool visible = ov.ToolbarVisibilityForTest == Visibility.Visible;
+                bool onScreen = pos.X >= 4 && pos.Y >= 4 &&
+                                pos.X + size.Width <= screenW - 4 + 0.5 &&
+                                pos.Y + size.Height <= screenH - 4 + 0.5;
+                log.AppendLine($"拖出屏外工具栏：可见={visible} 位置={pos.X:0},{pos.Y:0} " +
+                               $"尺寸={size.Width:0}x{size.Height:0} 屏内={onScreen}");
+                Expect("选区拖出屏幕左侧/底侧，工具栏还得露出来", visible);
+                Expect("工具栏能量出真实宽高（量成 0 就没法落位）", size.Width > 100 && size.Height > 10);
+                Expect("可见段比工具栏还窄时，工具栏贴屏幕左边而不是跑到屏幕外", pos.X == 4);
+                Expect("拖出屏外时工具栏整条落在屏内", onScreen);
+
+                // 选区外是死区（点外面不会重新框选），光标得是箭头；以前挂的是十字，
+                // 看着像随时能拉新框，实际点下去什么都不发生。
+                ov.UpdateCursorForTest(new Point(dd.Bounds.X + 800, dd.Bounds.Y + 400));
+                Expect("选区外的暗区是箭头，不是十字", ov.Cursor == Cursors.Arrow);
+                ov.UpdateCursorForTest(new Point(dd.Bounds.X + 100, dd.Bounds.Y + 300));
+                Expect("选区里面还是移动光标", ov.Cursor == Cursors.SizeAll);
+                controller.Abort();
+            }
+
+            // 13) 收层光标回归（0.1.33）：鼠标正压在截图层上点「完成」时，十字最容易留在屏幕上。
+            //     先摆一块普通窗口接盘，把鼠标挪进截图层，收层后必须当场变回箭头，不能等鼠标动。
+            {
+                var dd = displays.FirstOrDefault(x => x.IsPrimary) ?? displays[0];
+                var host = new Window
+                {
+                    WindowStyle = WindowStyle.None,
+                    ResizeMode = ResizeMode.NoResize,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Topmost = true,
+                    Background = Brushes.White,
+                    Cursor = Cursors.Arrow,
+                    Left = dd.Bounds.X / dd.Scale + 100,
+                    Top = dd.Bounds.Y / dd.Scale + 100,
+                    Width = 300,
+                    Height = 200
+                };
+                host.Show();
+                LikeShot.Native.Win32.GetCursorPos(out var savedCursor);
+                int px = (int)(dd.Bounds.X + 180 * dd.Scale), py = (int)(dd.Bounds.Y + 160 * dd.Scale);
+                LikeShot.Native.Win32.SetCursorPos(px, py);
+                controller.BeginCapture();
+                LikeShot.Native.Win32.SetCursorPos(px + 2, py);   // 开窗不会主动问光标，挪一下逼它算
+                LikeShot.Native.Win32.SetCursorPos(px, py);
+                FlushIdle();
+                nint arrow = LikeShot.Native.Win32.LoadCursor(0, LikeShot.Native.Win32.IDC_ARROW);
+                nint cursorOnOverlay = CursorHandle();
+                controller.Abort();
+                PumpApplicationIdle();
+                nint cursorAfterClose = CursorHandle();
+                log.AppendLine($"收层光标：压在截图层上={cursorOnOverlay:x}（箭头={arrow:x}） 收层后={cursorAfterClose:x}");
+                Expect("鼠标压在截图层上时是十字，不是箭头", cursorOnOverlay != 0 && cursorOnOverlay != arrow);
+                Expect("收层后光标当场回到箭头，不用等鼠标动", cursorAfterClose == arrow);
+                LikeShot.Native.Win32.SetCursorPos(savedCursor.X, savedCursor.Y);
+                host.Close();
+            }
         }
         catch (Exception ex)
         {
@@ -476,6 +560,64 @@ public static class SelfTest
     private static void FlushIdle() =>
         System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(
             () => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
+
+    /// <summary>把消息泵到 ApplicationIdle：比 ContextIdle 还低，收层后的光标重算排在这一级。</summary>
+    private static void PumpApplicationIdle() =>
+        System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(
+            () => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+    /// <summary>此刻系统真正显示的光标句柄。</summary>
+    private static nint CursorHandle()
+    {
+        var info = new LikeShot.Native.Win32.CURSORINFO
+        {
+            cbSize = System.Runtime.InteropServices.Marshal.SizeOf<LikeShot.Native.Win32.CURSORINFO>()
+        };
+        return LikeShot.Native.Win32.GetCursorInfo(ref info) ? info.hCursor : 0;
+    }
+
+    /// <summary>
+    /// 工具栏归属与落位回归（0.1.32）：选框拖出屏幕左侧和底侧时，下方锚点整个落在桌面外，
+    /// 以前所有覆盖层都判「不归我」，整条工具栏消失。归属改按「可见面积最大的屏」，
+    /// 落位改按可见那一段算，两个都得守住。纯矩形运算，不开窗口。
+    /// </summary>
+    private static void ProbeToolbarPlacement(StringBuilder log)
+    {
+        var testDisplay = new Display(0, new Int32Rect(0, 0, 1000, 800), 1.0, true, "TEST");
+        var testDisplays = new[] { testDisplay };
+        var spilled = new Int32Rect(-120, 100, 400, 760);   // 左出 120、底出 60
+        var hostSpilled = LikeShot.UI.CaptureOverlay.ToolbarHostFor(spilled, testDisplays);
+        var hostGone = LikeShot.UI.CaptureOverlay.ToolbarHostFor(new Int32Rect(-900, 100, 400, 300), testDisplays);
+        var stacked = new[]
+        {
+            new Display(0, new Int32Rect(0, 0, 1000, 800), 1.0, true, "A"),
+            new Display(1, new Int32Rect(0, 800, 1000, 800), 1.0, false, "B")
+        };
+        // 贴上屏底边但没跨过去：下方 10px 锚点掉进下屏了，不能让下屏把工具栏领走。
+        var hostNearEdge = LikeShot.UI.CaptureOverlay.ToolbarHostFor(new Int32Rect(100, 740, 300, 50), stacked);
+        // 真的跨到下屏 60px：交给下屏，工具栏贴在那 60px 下面。
+        var hostCross = LikeShot.UI.CaptureOverlay.ToolbarHostFor(new Int32Rect(100, 760, 300, 100), stacked);
+        var visible = LikeShot.UI.CaptureOverlay.Intersect(spilled, testDisplay.Bounds);
+        var screen = new Size(1000, 800);
+        var bar = new Size(300, 40);
+        var placeSpilled = LikeShot.UI.CaptureOverlay.ToolbarPlacement(
+            new Rect(visible.X, visible.Y, visible.Width, visible.Height), bar, screen);
+        var placeNormal = LikeShot.UI.CaptureOverlay.ToolbarPlacement(new Rect(100, 100, 300, 260), bar, screen);
+        var placeFull = LikeShot.UI.CaptureOverlay.ToolbarPlacement(new Rect(0, 0, 1000, 800), bar, screen);
+        static bool OnScreen(Rect r, Size s) =>
+            r.Left >= 0 && r.Top >= 0 && r.Right <= s.Width && r.Bottom <= s.Height;
+        log.AppendLine($"工具栏归属：拖出屏外={hostSpilled?.Index.ToString() ?? "没有"} 整块在屏外={hostGone?.Index.ToString() ?? "没有"} " +
+                       $"可见段={visible.Width}x{visible.Height} 落位={placeSpilled.X:0},{placeSpilled.Y:0}");
+        log.AppendLine($"工具栏落位：普通={placeNormal.X:0},{placeNormal.Y:0} 满屏={placeFull.X:0},{placeFull.Y:0}");
+        Expect("选区拖出屏幕左侧和底侧，工具栏仍归这块屏", hostSpilled?.Index == 0);
+        Expect("选区整块在屏幕外，才允许没有归属", hostGone == null);
+        Expect("选区贴上屏底边、锚点掉进下屏，工具栏仍归上屏", hostNearEdge?.Index == 0);
+        Expect("选区真的跨到下屏，工具栏跟到下屏", hostCross?.Index == 1);
+        Expect("拖出屏外时可见段按交集裁", visible == new Int32Rect(0, 100, 280, 700));
+        Expect("拖出屏外时工具栏仍完整落在屏内", OnScreen(placeSpilled, screen));
+        Expect("普通选区工具栏仍在选区下方右对齐", placeNormal.X == 100 && placeNormal.Y == 370);
+        Expect("满屏选区工具栏压在可见选区底边内侧", OnScreen(placeFull, screen) && placeFull.Top == 751);
+    }
 
     private static int ClosePins()
     {
@@ -526,6 +668,7 @@ public static class SelfTest
             //      所以历史页这段流程里它必须跑成。
             int settlesBefore = CaptureController.SettlesForTest;
             store.AddLater(MakeTestImage(320, 200, Color.FromRgb(5, 6, 7)), HistoryStore.SourceCapture);
+            HistoryStore.WaitForPendingWriteForTest();
             FlushIdle();
             log.AppendLine($"入库收摊：{(CaptureController.SettlesForTest == settlesBefore + 1 ? "跟着入库跑了" : "没跑")}");
             Expect("入库后排的那次压堆真的跑了（不跑就是每截一张漏几十 MB）",
@@ -626,8 +769,11 @@ public static class SelfTest
         Directory.CreateDirectory(dir);
 
         LongPageWindow? page = null;
+        LongPageWindow? stackPage = null;
         StaticPaneWindow? pane = null;
+        StaticPaneWindow? stackPane = null;
         int paneX = 0;
+        LikeShot.Native.Win32.GetCursorPos(out var cursorWas);
         try
         {
             var d = Display.All().First(x => x.IsPrimary);
@@ -659,9 +805,28 @@ public static class SelfTest
             session.PointerUp(new System.Windows.Point(x1, y1));
             log.AppendLine($"选区={session.FinalRect().Width}x{session.FinalRect().Height}@{session.FinalRect().X},{session.FinalRect().Y}");
 
+            // WPF 的 ScrollViewer 处理 WM_MOUSEWHEEL 时还会看真实光标在哪；自检不能靠
+            // 用户上次把鼠标留在哪儿来决定滚不滚。长截图期间把光标放到选区中心，
+            // 跑完在 finally 里放回原处。浏览器不依赖这个，但这样测试才是确定的。
+            LikeShot.Native.Win32.SetCursorPos(box.X + box.Width / 2, box.Y + box.Height / 2);
+
             controller.BeginLongCaptureForTest();
             var runner = controller.RunnerForTest;
             if (runner == null) throw new InvalidOperationException("长截图没起来");
+
+            // 先等选区裁完，再摆假残影窗。裁区现在会把「压在目标窗上面的窗口」也算进去，
+            // 残影窗要是提前摆好，它自己就会把选区顶边啃掉一截——那是测试自己挡自己，
+            // 不是产品的锅。裁区在首拍前 200ms 落地，残影窗在后面 200ms 摆，仍赶得上首拍。
+            var clipWatch = Stopwatch.StartNew();
+            while (clipWatch.ElapsedMilliseconds < 4000)
+            {
+                var r = runner.RegionForTest;
+                if (r.Width < box.Width - 4 || r.Height < box.Height - 4) break;
+                await Task.Delay(20);
+            }
+            clipWatch.Stop();
+            log.AppendLine($"裁区落地 {clipWatch.ElapsedMilliseconds}ms：" +
+                           $"{runner.RegionForTest.Width}x{runner.RegionForTest.Height}@{runner.RegionForTest.X},{runner.RegionForTest.Y}");
 
             // 残影回归（0.1.24）：覆盖层刚藏起来那阵，走显卡合成的窗口（浏览器最典型）
             // 常常留着一块没重绘的黑，用户看到的就是「长截图一开始左上角有个黑方块，滚一下就没了」。
@@ -684,6 +849,18 @@ public static class SelfTest
                 for (int i = 0; i + 2 < pb.Length; i += 4)
                     if (pb[i] < 24 && pb[i + 1] < 24 && pb[i + 2] < 24) darkPx++;
                 residueCaught = darkPx * 2 > totalPx;
+                if (!residueCaught)
+                {
+                    // 拍不到就留一张现场图：只写一句「空转」的话，下次还是不知道被谁挡了。
+                    var bmp = BitmapSource.Create(inner.Width, inner.Height, 96, 96,
+                        PixelFormats.Bgra32, null, pb, inner.Width * 4);
+                    var enc = new PngBitmapEncoder();
+                    enc.Frames.Add(BitmapFrame.Create(bmp));
+                    string probePath = Path.Combine(dir, "residue-probe.png");
+                    using var fs = File.Create(probePath);
+                    enc.Save(fs);
+                    log.AppendLine($"残影探针现场 -> {probePath}");
+                }
             }
             log.AppendLine($"假残影窗 {residueRect.Width}x{residueRect.Height}@{residueRect.X},{residueRect.Y}：" +
                            $"实时抓屏里{(residueCaught ? "是黑的（拍到了）" : "没拍到，这条回归等于空转")} 近黑 {darkPx}/{totalPx}");
@@ -702,6 +879,31 @@ public static class SelfTest
             Expect("首拍就得有内容进画布（0 就是首帧抓到空画布）", seed > 0);
             Expect($"首拍要在 3 秒内落地（实得 {firstFrameWatch.ElapsedMilliseconds}ms，超了就是安顿期堆太多活）",
                 seed > 0 && firstFrameWatch.ElapsedMilliseconds < 3000);
+
+            // 工具栏长度回归（0.1.37）：状态行以前是独立 TextBlock，文案一长就把整条菜单
+            // 横向撑开——按钮只占左边一截，右边拖出一大块空黑底。状态行必须跟工具栏同宽，
+            // 超出的字省略，绝不能反过来决定窗口宽度。
+            {
+                var bar = runner.BarForTest;
+                var widthWatch = Stopwatch.StartNew();
+                while (widthWatch.ElapsedMilliseconds < 1500 && bar.StripWidthForTest <= 0)
+                    await Task.Delay(20);
+                var statusWatch = Stopwatch.StartNew();
+                while (statusWatch.ElapsedMilliseconds < 1500 && !bar.StatusTextForTest.Contains("已拼接"))
+                    await Task.Delay(20);
+                string productStatus = bar.StatusTextForTest;
+                log.AppendLine($"长截图状态文案：{productStatus}");
+                Expect("长截图状态栏不暴露工具栏/预览这类内部实现",
+                    !productStatus.Contains("工具栏") && !productStatus.Contains("预览") &&
+                    !productStatus.Contains("收尾时会补拍"));
+                double stripWidth = bar.StripWidthForTest;
+                bar.SetStatus("已拼接 123,456 像素 · 继续滚动页面，完成后自动保存");
+                await Task.Delay(80);
+                log.AppendLine($"长截图工具栏：按钮条宽={stripWidth:0.#} 长文案后整窗宽={bar.WindowWidthForTest:0.#}");
+                Expect("状态文案再长也不能把长截图工具栏横向撑开",
+                    stripWidth > 0 && Math.Abs(bar.WindowWidthForTest - stripWidth) <= 2);
+                bar.SetStatus("滚动页面，自动拼接长图");
+            }
 
             // 跨窗口选区回归（0.1.25）：满屏框横跨页面窗和品红窗，首拍前选区必须
             // 裁进指针下的页面窗——不裁的话右边那块品红会被当成「滚出来的新内容」
@@ -755,6 +957,47 @@ public static class SelfTest
                 Expect("工具栏下面放得下就放下面", t1 == 810);
                 Expect("下面放不下就翻到选区上沿", t2 == 20);
                 Expect("上下都放不下就压进选区底边内侧，绝不兜到屏幕顶上", t3 == 926);
+            }
+
+            // 长截图高度上限（0.1.32）：不再一律 30000 行。宽度越大，一行越贵，
+            // 按 256MB 画布预算能拼的高度越短——4K 宽还按 30000 行算就是 460MB 画布，
+            // 出图再复制一份直接翻倍。
+            {
+                int at1080 = LongStitcher.MaxHeightFor(1920);
+                int at4k = LongStitcher.MaxHeightFor(3840);
+                int narrow = LongStitcher.MaxHeightFor(800);
+                log.AppendLine($"长截图高度上限：1920→{at1080} 3840→{at4k} 800→{narrow}");
+                Expect("1080p 宽能拼满 30000 行硬顶", at1080 == 30000);
+                Expect("4K 宽按 256MB 预算封到 17476 行", at4k == 17476);
+                Expect("窄选区不超过 30000 行硬顶", narrow == 30000);
+            }
+
+            // 叠窗裁区（0.1.36）：上面的窗口盖住目标窗一截时，不能只信目标窗自己的矩形。
+            // 被压在下面的最大化窗口矩形也是整屏，只裁矩形等于没裁——长图会把上层窗口
+            // 和下层页面一起拼进去，正是用户报的「首屏 + 底下的页面」。
+            // 现在改成按像素问 WindowFromPoint，这里直接喂可见性网格验证取最大矩形的算法。
+            {
+                var screen = new Int32Rect(0, 0, 3200, 2000);
+                const int step = 10;
+                const int rows = 200, cols = 320;
+                static bool[,] Mask(int rows, int cols, Func<int, int, bool> on)
+                {
+                    var m = new bool[rows, cols];
+                    for (int r = 0; r < rows; r++)
+                    for (int c = 0; c < cols; c++) m[r, c] = on(r, c);
+                    return m;
+                }
+
+                var top = LongCaptureRunner.LargestVisibleRect(
+                    Mask(rows, cols, (r, _) => r >= 12), screen, step);
+                var side = LongCaptureRunner.LargestVisibleRect(
+                    Mask(rows, cols, (_, c) => c < 240), screen, step);
+                var sandwich = LongCaptureRunner.LargestVisibleRect(
+                    Mask(rows, cols, (r, _) => r >= 40 && r < 160), screen, step);
+                log.AppendLine($"叠窗裁区：上盖→{top.X},{top.Y} {top.Width}x{top.Height} 侧盖→{side.X},{side.Y} {side.Width}x{side.Height} 上下夹→{sandwich.Height}@{sandwich.Y}");
+                Expect("上面压一块时留下底下整条", top.Y == 120 && top.Height == 1880 && top.Width == 3200);
+                Expect("旁边压一块时留下左边整条", side.X == 0 && side.Width == 2400 && side.Height == 2000);
+                Expect("上下都压时留中间那条", sandwich.Y == 400 && sandwich.Height == 1200);
             }
 
             // 预留底栏回归（0.1.18）：压在选区底边的工具栏那几行是自家像素，
@@ -831,7 +1074,7 @@ public static class SelfTest
                 bool atBottom = offset >= scrollable - 1;
                 if (ticks % 10 == 0 || atBottom)
                     log.AppendLine($"t+{ticks + 1}s 画布={now} 页面已滚={offset:0}/{scrollable:0} DIP");
-                if (now >= LongStitcher.MaxHeight) { log.AppendLine("撞到长度上限"); break; }
+                if (runner.StitchFullForTest) { log.AppendLine("撞到长度上限"); break; }
                 if (atBottom && stuck >= 2) break;
             }
             log.AppendLine($"跑了 {ticks + 1} 秒收工");
@@ -843,6 +1086,16 @@ public static class SelfTest
             preview.UpdateLayout();
             if (preview.IsVisible && preview.ActualWidth >= 1 && preview.ActualHeight >= 1)
             {
+                double scrL = d.Bounds.X / d.Scale, scrT = d.Bounds.Y / d.Scale;
+                double scrR = (d.Bounds.X + d.Bounds.Width) / d.Scale;
+                double scrB = (d.Bounds.Y + d.Bounds.Height) / d.Scale;
+                bool onScreen = preview.Left >= scrL - 2 && preview.Top >= scrT - 2 &&
+                                preview.Left + preview.ActualWidth <= scrR + 2 &&
+                                preview.Top + preview.ActualHeight <= scrB + 2;
+                log.AppendLine($"预览落位：{preview.Left:0},{preview.Top:0} " +
+                               $"{preview.ActualWidth:0}x{preview.ActualHeight:0} 屏幕={scrL:0},{scrT:0}..{scrR:0},{scrB:0}" +
+                               $" 在屏内={(onScreen ? "是" : "否")}");
+                Expect("长截图实时预览必须整窗落在屏幕内，右下角不许伸出去", onScreen);
                 int pw = (int)Math.Ceiling(preview.ActualWidth), ph = (int)Math.Ceiling(preview.ActualHeight);
                 var rtb = new RenderTargetBitmap(pw, ph, 96, 96, PixelFormats.Pbgra32);
                 rtb.Render(preview);
@@ -960,6 +1213,50 @@ public static class SelfTest
             runner.Cancel();
             log.AppendLine("—— 拼接逐帧判定 ——");
             log.AppendLine(runner.StitchDiag);
+
+            // 分屏叠窗回归（0.1.36）：上面一页只占 45% 高，底下垫一块满屏静态窗。
+            // 选区照满屏拉，中心落在底下的静态窗上；左上角和起手点都在上面那页。
+            // 旧逻辑按中心挑窗，会把底下满屏窗整块拼进长图；现在按左上角挑上面那页，
+            // 再用 WindowFromPoint 网格裁出它真正露出的 45%。
+            {
+                pane?.Close(); pane = null;   // 前一组的静态窗还开着，会挡住这一组
+                var full = new Int32Rect(d.Bounds.X, d.Bounds.Y, d.Bounds.Width, d.Bounds.Height);
+                int pageH = (int)Math.Round(d.Bounds.Height * 0.45);
+                stackPane = new StaticPaneWindow(full, d.Scale);
+                stackPane.Show();
+                var paneHwnd = new System.Windows.Interop.WindowInteropHelper(stackPane).Handle;
+                stackPage = new LongPageWindow(1.0, 0.45);
+                stackPage.Show();
+                await Task.Delay(700);
+
+                controller.BeginCapture();
+                var s2 = controller.SessionForTest!;
+                var p0 = new Point(box.X + 10, box.Y + 10);   // 左上起手：落在上面那页
+                var p1 = new Point(box.X + box.Width - 1, box.Y + box.Height - 1);
+                s2.PointerDown(p0, LeftOrRight.Left);
+                for (int i = 1; i <= 8; i++)
+                    s2.PointerMove(new Point(p0.X + (p1.X - p0.X) * i / 8, p0.Y + (p1.Y - p0.Y) * i / 8));
+                s2.PointerUp(p1);
+                log.AppendLine($"分屏叠窗选区={s2.FinalRect().Width}x{s2.FinalRect().Height}@{s2.FinalRect().X},{s2.FinalRect().Y}" +
+                               $" 起手={p0.X},{p0.Y} 上层高={pageH}");
+
+                LikeShot.Native.Win32.SetCursorPos(box.X + box.Width / 2, box.Y + pageH / 2);
+                controller.BeginLongCaptureForTest();
+                var r2 = controller.RunnerForTest ?? throw new InvalidOperationException("分屏叠窗长截图没起来");
+                r2.SelfTestOccluder = paneHwnd;
+                var watch = Stopwatch.StartNew();
+                while (watch.ElapsedMilliseconds < 5000 && r2.RegionForTest.Height > pageH + 16)
+                    await Task.Delay(20);
+                watch.Stop();
+                var reg = r2.RegionForTest;
+                log.AppendLine($"分屏叠窗裁区 {watch.ElapsedMilliseconds}ms：{reg.Width}x{reg.Height}@{reg.X},{reg.Y}" +
+                               $"（上层页高 {pageH}，整屏 {box.Height}）");
+                Expect("分屏叠窗时按左上角挑上面那页，只留它露出的上半条",
+                    reg.Y <= p0.Y + 16 && reg.Y + reg.Height <= box.Y + pageH + 16);
+                r2.Cancel();
+                stackPage.Close(); stackPage = null;
+                stackPane.Close(); stackPane = null;
+            }
         }
         catch (Exception ex)
         {
@@ -969,7 +1266,10 @@ public static class SelfTest
         finally
         {
             page?.Close();
+            stackPage?.Close();
             pane?.Close();
+            stackPane?.Close();
+            LikeShot.Native.Win32.SetCursorPos(cursorWas.X, cursorWas.Y);
         }
 
         string report = Path.Combine(dir, "long-report.txt");
@@ -1009,7 +1309,7 @@ public static class SelfTest
         public const double HeadDip = 60, FootDip = 40;
         private readonly ScrollViewer _scroll = new();
 
-        public LongPageWindow(double widthFraction = 1.0)
+        public LongPageWindow(double widthFraction = 1.0, double heightFraction = 1.0)
         {
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -1021,7 +1321,7 @@ public static class SelfTest
             Left = SystemParameters.VirtualScreenLeft;
             Top = SystemParameters.VirtualScreenTop;
             Width = SystemParameters.VirtualScreenWidth * widthFraction;
-            Height = SystemParameters.VirtualScreenHeight;
+            Height = SystemParameters.VirtualScreenHeight * heightFraction;
 
             var band = new StackPanel();
             for (int i = 0; i < LineCount; i++)
@@ -1096,6 +1396,7 @@ public static class SelfTest
             ShowInTaskbar = false;
             ShowActivated = false;
             Topmost = true;
+            Title = "LikeShot 遮挡测试";
             Background = new SolidColorBrush(Color.FromRgb(255, 0, 255));
             Left = physical.X / scale;
             Top = physical.Y / scale;
@@ -1846,10 +2147,10 @@ public static class SelfTest
             log.AppendLine($"打开时状态「{win.StatusForTest}」 我们自己挂着这个键={oursAtOpen} 提示「{win.ChordHintForTest}」");
             // 键位归属假警告回归（0.1.23）：那个键正被我们自己挂着时，外面再探一次必然探到「占用」，
             // 于是一打开设置就黄字劝他换键——其实按下去好好的。
-            Expect("我们自己接着的键，提示不许说成「已被其它程序注册」",
-                !oursAtOpen || !win.ChordHintForTest.Contains("已被其它程序注册"));
-            Expect("我们自己接着的键，提示要如实说是我们在接",
-                !oursAtOpen || win.ChordHintForTest.Contains("我们自己"));
+            Expect("我们自己接着的键，提示不许说成「已被其他程序占用」",
+                !oursAtOpen || !win.ChordHintForTest.Contains("已被其他程序占用"));
+            Expect("我们自己接着的键，提示要如实说明由 LikeShot 使用",
+                !oursAtOpen || win.ChordHintForTest.Contains("由 LikeShot 使用"));
 
             win.ChordForTest = testChord;
             win.YieldForTest = "__NoSuchProcessForTest";
@@ -2164,6 +2465,16 @@ public static class SelfTest
         var now = LikeShot.Shell.UpdateChecker.CurrentVersion;
         sb.AppendLine($"当前进程版本={now}（三段 {LikeShot.Shell.UpdateChecker.CurrentVersionText}）");
         Expect("当前版本要从 exe 里读出三段，不能是 0.0.0", now.Major + now.Minor + now.Build > 0);
+
+        // 安装器校验（0.1.32）：sha256sum 的两段式、裸 hex 都要认；短了/非 hex 一律不给过。
+        string hex = new('a', 64);
+        var sumLine = LikeShot.Shell.UpdateChecker.ParseChecksum($"{hex}  LikeShot-0.1.32-win-x64-setup.exe\n");
+        var sumBare = LikeShot.Shell.UpdateChecker.ParseChecksum(hex.ToUpperInvariant());
+        var sumJunk = LikeShot.Shell.UpdateChecker.ParseChecksum("not-a-hash");
+        sb.AppendLine($"校验文件解析：两段式={sumLine?[..8]}… 裸hex={sumBare?[..8]}… 乱写={sumJunk ?? "null"}");
+        Expect("sha256sum 的「哈希 + 文件名」要认出哈希", sumLine == hex);
+        Expect("裸十六进制也要认（大小写不敏感）", sumBare == hex);
+        Expect("认不出校验值时给 null，不能拿半截字符串去比", sumJunk == null);
         return sb.ToString();
     }
 }

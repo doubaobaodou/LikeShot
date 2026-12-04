@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
 
@@ -243,6 +244,16 @@ public sealed class UpdateChecker
             return $"下载没完成：{DescribeFailure(ex)}";
         }
 
+        // 安装器是「下载完直接执行」的东西，至少得对一次哈希再拉起来。
+        // 校验文件按 pack.cmd 的约定跟安装器同名加 .sha256；旧版本没有这个资产，
+        // 那种情况只记日志放行，不然已经发出去的老版本永远升不上来。
+        var verifyError = await VerifyInstallerAsync(url, path);
+        if (verifyError != null)
+        {
+            try { File.Delete(path); } catch { /* 删不掉也不影响结论：反正不启动它 */ }
+            return verifyError;
+        }
+
         try
         {
             Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
@@ -254,5 +265,61 @@ public sealed class UpdateChecker
             Log.Error("启动更新安装器失败", ex);
             return $"安装器没拉起来：{ex.Message}（文件已存到 {path}）";
         }
+    }
+
+    /// <summary>
+    /// 下载完的安装器对一次 SHA-256。返回 null 表示校验通过或这一版没有校验文件；
+    /// 否则是给用户看的原因（调用方负责删掉文件、不启动）。
+    /// </summary>
+    private static async Task<string?> VerifyInstallerAsync(string url, string path)
+    {
+        string expected;
+        try
+        {
+            using var resp = await Http.GetAsync(url + ".sha256", HttpCompletionOption.ResponseHeadersRead);
+            if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                Log.Write("更新校验：这一版没有 .sha256 资产，跳过校验（旧版本都没带）");
+                return null;
+            }
+            resp.EnsureSuccessStatusCode();
+            expected = ParseChecksum(await resp.Content.ReadAsStringAsync()) ?? "";
+            if (expected.Length == 0)
+                return "校验文件里认不出 SHA-256，安装器没有启动";
+        }
+        catch (Exception ex)
+        {
+            Log.Error("更新校验：校验文件没取到", ex);
+            return $"安装器下载好了，但校验文件没取到：{DescribeFailure(ex)}";
+        }
+
+        try
+        {
+            await using var fs = File.OpenRead(path);
+            var actual = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(fs));
+            if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+                return $"安装器校验对不上（期望 {expected[..12]}…，实际 {actual[..12]}…），已删掉下载的文件";
+            Log.Write($"更新校验：SHA-256 对上 {actual}");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("更新校验：算哈希失败", ex);
+            return $"安装器算不出校验值：{ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// 认 `&lt;64 位十六进制&gt;  文件名`（sha256sum 口径）或裸十六进制。
+    /// internal 供自检直接打。
+    /// </summary>
+    internal static string? ParseChecksum(string text)
+    {
+        foreach (var raw in text.Split('\n', '\r'))
+        {
+            var token = raw.Trim().Split(' ', '\t')[0];
+            if (token.Length == 64 && token.All(Uri.IsHexDigit)) return token.ToLowerInvariant();
+        }
+        return null;
     }
 }

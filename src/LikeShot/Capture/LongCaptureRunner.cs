@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -31,7 +32,6 @@ public sealed class LongCaptureRunner : IDisposable
     private int _stableTicks;
     private bool _finished;
     private bool _closed;       // 窗口已经关掉：补拍的收尾不能再把它们 Show 回来
-    private string _clipNote = "";   // 选区裁进滚动窗口之后，状态栏要一直带着这句解释
 
     public LongCaptureRunner(CaptureSession session, Action exitCapture)
     {
@@ -55,9 +55,16 @@ public sealed class LongCaptureRunner : IDisposable
 
     /// <summary>选区底边被自家悬浮窗压住、整段预留掉的行数；0 表示工具栏和预览都在选区外。</summary>
     internal int ReservedFooterForTest => _stitcher?.ReservedFooter ?? 0;
+    internal ToolbarWindow BarForTest => _bar;
 
     /// <summary>自检用：此刻真正在拼的选区（首拍前可能已裁进滚动窗口）。</summary>
     internal Int32Rect RegionForTest => _region;
+
+    /// <summary>自检用：这一扇测试遮挡窗要留在桌面上，不能跟着自家整屏窗一起藏掉。</summary>
+    internal nint SelfTestOccluder { get; set; }
+
+    /// <summary>自检用：画布已经到这一宽度下的高度上限。</summary>
+    internal bool StitchFullForTest => _stitcher?.IsFull ?? false;
 
     public void Start()
     {
@@ -65,7 +72,14 @@ public sealed class LongCaptureRunner : IDisposable
         // 第一次进长截图这条路径全是首次 JIT，先收后立的写法会拉出几百毫秒的
         // 光板屏幕——看着就像「透出来的不是我要截的页面」。
         _frame.ShowPassThrough();
-        foreach (var overlay in _session.Overlays) overlay.Hide();
+        foreach (var overlay in _session.Overlays)
+        {
+            // 截图层藏起来后，鼠标底下换成取景框/真实页面；不主动重算的话，
+            // 截图层那把十字会一直挂到用户下次挪鼠标。
+            overlay.Cursor = Cursors.Arrow;
+            overlay.Hide();
+        }
+        Win32.RefreshCursor();
         _bar.ShowBar(_session.Displays, _region, _session.UiScale);
         _preview.Reset(_horizontal);
         _preview.Attach(_session.Displays, _region);
@@ -88,8 +102,34 @@ public sealed class LongCaptureRunner : IDisposable
         if (_finished) return;
 
         int cx = _region.X + _region.Width / 2, cy = _region.Y + _region.Height / 2;
-        var target = Win32.WindowFromPoint(new Win32.POINT { X = cx, Y = cy });
-        Log.Write($"长截图首拍前目标窗口 {DescribeWindow(target)}");
+
+        // 用「选区左上角」挑目标窗：上下分屏时用户要的是上面那一页，右下角起手只是拖框习惯。
+        // 旧逻辑用选区正中心，中心常常落在压在下层的另一扇窗上，长图就把两扇窗一起拼了。
+        // 左上角要是桌面/任务栏（没窗口），再退回起手点/中心。
+        var anchor = _session.SelectionAnchor;
+        int ax = (int)Math.Round(anchor.X), ay = (int)Math.Round(anchor.Y);
+        // 从选区右下角起手时，起手点正好落在选区边界上（Rect 的右/下边是开区间）。
+        // 这种「贴边」不算把选区拖走了：夹回选区里最后一像素继续用；真离得远才退回中心。
+        if (ax < _region.X - 2 || ax > _region.Right() + 2 ||
+            ay < _region.Y - 2 || ay > _region.Bottom() + 2)
+        {
+            ax = cx;
+            ay = cy;
+        }
+        else
+        {
+            ax = Math.Clamp(ax, _region.X, _region.Right() - 1);
+            ay = Math.Clamp(ay, _region.Y, _region.Bottom() - 1);
+        }
+
+        // 先问选区左上角：上下分屏时用户要的是上面那一页，右下角起手只是拖框习惯。
+        // 左上角落在哪扇窗，就滚哪扇；那里要是桌面/任务栏（没窗口），再退回起手点/中心。
+        int lx = Math.Min(_region.X + 4, _region.Right() - 1);
+        int ly = Math.Min(_region.Y + 4, _region.Bottom() - 1);
+        var target = Win32.WindowFromPoint(new Win32.POINT { X = lx, Y = ly });
+        if (target == nint.Zero || IsDesktopWindow(target))
+            target = Win32.WindowFromPoint(new Win32.POINT { X = ax, Y = ay });
+        Log.Write($"长截图首拍前目标窗口 {DescribeWindow(target)}（左上 {lx},{ly}，起手 {ax},{ay}）");
 
         // 选区跨了多个窗口时先裁进会滚的那一个，再留证、再踢：后面所有坐标都跟着裁过的选区走。
         ClipToTargetWindow(target);
@@ -135,38 +175,144 @@ public sealed class LongCaptureRunner : IDisposable
         if (target == nint.Zero) return;
         var root = Win32.GetAncestor(target, Win32.GA_ROOTOWNER);
         if (root == nint.Zero) return;
-        foreach (var w in new Window[] { _bar, _preview })
-            if (new System.Windows.Interop.WindowInteropHelper(w).Handle == root) return;
+        var own = new HashSet<nint>
+        {
+            new System.Windows.Interop.WindowInteropHelper(_frame).Handle,
+            new System.Windows.Interop.WindowInteropHelper(_bar).Handle,
+            new System.Windows.Interop.WindowInteropHelper(_preview).Handle
+        };
+        foreach (var overlay in _session.Overlays)
+            own.Add(new System.Windows.Interop.WindowInteropHelper(overlay).Handle);
+        if (own.Contains(root)) return;
 
-        var rect = VisibleRect(root);
-        int x1 = Math.Max(_region.X, rect.Left), y1 = Math.Max(_region.Y, rect.Top);
-        int x2 = Math.Min(_region.X + _region.Width, rect.Right);
-        int y2 = Math.Min(_region.Y + _region.Height, rect.Bottom);
-        var clipped = new Int32Rect(x1, y1, x2 - x1, y2 - y1);
-        if (clipped.Width < 200 || clipped.Height < 200) return;   // 裁完只剩一条：宁可照旧也不把选区裁没
-        if (clipped.X == _region.X && clipped.Y == _region.Y &&
-            clipped.Width == _region.Width && clipped.Height == _region.Height) return;
+        // 光靠上面这几个句柄不够：WPF 透明层/取景框有时会再挂一个顶层窗，漏掉一个
+        // 整屏的自家窗，WindowFromPoint 就全问回自己，裁区直接失效。把本进程所有
+        // 可见顶层窗都算自家（目标窗本身除外——自检时目标窗也在本进程里）。
+        uint selfPid = (uint)Environment.ProcessId;
+        Win32.EnumWindows((h, _) =>
+        {
+            Win32.GetWindowThreadProcessId(h, out uint pid);
+            if (pid != selfPid || h == root || h == SelfTestOccluder || !Win32.IsWindowVisible(h)) return true;
+            // 只藏盖住整块选区的自家顶层窗（取景框/遮罩那种）；工具栏、预览、历史窗
+            // 只盖一部分，留着它们反而能把真实遮挡算进去，也不会让用户看见窗口闪一下。
+            Win32.GetWindowRect(h, out var wr);
+            if (wr.Left <= _region.X && wr.Top <= _region.Y &&
+                wr.Right >= _region.X + _region.Width && wr.Bottom >= _region.Y + _region.Height)
+                own.Add(h);
+            return true;
+        }, nint.Zero);
+
+        // 直接按整块选区逐点问「最上面是不是目标窗」。目标窗自己的矩形也可能撒谎：
+        // Windows 上下分屏时两扇窗都报最大化整屏，DWM 边框还会滞后一拍；信它反而会
+        // 把选区先裁窄。逐点采样只认当下真实命中，选区内哪些像素属于目标窗一目了然。
+        var area = _region;
+        if (area.Width <= 0 || area.Height <= 0) return;
+
+        const int step = 10;
+        int cols = (area.Width + step - 1) / step;
+        int rows = (area.Height + step - 1) / step;
+        var visible = new bool[rows, cols];
+        int hit = 0;
+
+        // WindowFromPoint 会照实返回压在最上面的窗口，哪怕它是点击穿透的自家截图层
+        // （实测 WS_EX_TRANSPARENT 也照样命中）。取样这一小会儿把自家窗口的窗口区域
+        // 清空，让系统按桌面真实层序回答；取完立刻恢复，不留痕迹。
+        var hidden = new List<nint>();
+        foreach (var h in own)
+        {
+            var rgn = Win32.CreateRectRgn(0, 0, 0, 0);
+            if (Win32.SetWindowRgn(h, rgn, true) != 0) hidden.Add(h);
+            else Win32.DeleteObject(rgn);
+        }
+        try
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                int y = Math.Min(area.Y + area.Height - 1, area.Y + r * step + step / 2);
+                for (int c = 0; c < cols; c++)
+                {
+                    int x = Math.Min(area.X + area.Width - 1, area.X + c * step + step / 2);
+                    var hitHwnd = Win32.WindowFromPoint(new Win32.POINT { X = x, Y = y });
+                    if (hitHwnd == nint.Zero) continue;
+                    if (Win32.GetAncestor(hitHwnd, Win32.GA_ROOTOWNER) != root) continue;
+                    visible[r, c] = true;
+                    hit++;
+                }
+            }
+        }
+        finally
+        {
+            foreach (var h in hidden) Win32.SetWindowRgn(h, nint.Zero, true);
+        }
+
+        var sampled = LargestVisibleRect(visible, area, step);
+        if (sampled.Width < 200 || sampled.Height < 200) return;   // 露出来的只剩一条：宁可照旧也不把选区裁没
+        if (sampled.X == _region.X && sampled.Y == _region.Y &&
+            sampled.Width == _region.Width && sampled.Height == _region.Height) return;
 
         Log.Write($"长截图选区裁进滚动窗口 {DescribeWindow(target)}：" +
                   $"{_region.Width}x{_region.Height}@{_region.X},{_region.Y} → " +
-                  $"{clipped.Width}x{clipped.Height}@{clipped.X},{clipped.Y}");
-        _region = clipped;
-        _clipNote = "（选区已裁进指针下的窗口：只拼它会滚的那一块）";
+                  $"{sampled.Width}x{sampled.Height}@{sampled.X},{sampled.Y}" +
+                  $"（取样 {rows}x{cols}，命中 {hit}）");
+        _region = sampled;
         _frame.UpdateRegion(_region);
         _bar.ShowBar(_session.Displays, _region, _session.UiScale);
         _preview.Reset(_horizontal);
         _preview.Attach(_session.Displays, _region);
     }
 
-    /// <summary>最大化窗口的 GetWindowRect 比可见范围大一圈（藏着_resize 边框），优先问 DWM 要真实边框。</summary>
-    private static Win32.RECT VisibleRect(nint hwnd)
+    /// <summary>
+    /// 在可见性网格里找最大的全 1 矩形（按行做柱状图，单调栈求最大矩形）。
+    /// 网格每格 step 像素，返回换算回物理像素的矩形；全是 0 时返回 0 宽高。
+    /// </summary>
+    internal static Int32Rect LargestVisibleRect(bool[,] visible, Int32Rect area, int step)
     {
-        int size = System.Runtime.InteropServices.Marshal.SizeOf<Win32.RECT>();
-        Win32.RECT rect;
-        if (Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_EXTENDED_FRAME_BOUNDS, out rect, size) == 0 &&
-            rect.Width > 0 && rect.Height > 0) return rect;
-        Win32.GetWindowRect(hwnd, out rect);
-        return rect;
+        int rows = visible.GetLength(0), cols = visible.GetLength(1);
+        if (rows == 0 || cols == 0) return default;
+        int[] heights = new int[cols];
+        int bestArea = 0, bestLeft = 0, bestRight = 0, bestBottom = 0, bestH = 0;
+        var stack = new Stack<int>();
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+                heights[c] = visible[r, c] ? heights[c] + 1 : 0;
+
+            stack.Clear();   // 每行重新算柱状图，上一行剩下的下标不能带进来
+            for (int c = 0; c <= cols; c++)
+            {
+                int bar = c == cols ? 0 : heights[c];
+                while (stack.Count > 0 && heights[stack.Peek()] > bar)
+                {
+                    int top = stack.Pop();
+                    int left = stack.Count == 0 ? 0 : stack.Peek() + 1;
+                    int width = c - left;
+                    int square = heights[top] * width;
+                    if (square <= bestArea) continue;
+                    bestArea = square;
+                    bestLeft = left;
+                    bestRight = c;
+                    bestBottom = r;
+                    bestH = heights[top];
+                }
+                if (c < cols) stack.Push(c);
+            }
+        }
+        if (bestArea == 0) return default;
+
+        int x = area.X + bestLeft * step;
+        int y = area.Y + (bestBottom - bestH + 1) * step;
+        int w = Math.Min((bestRight - bestLeft) * step, area.X + area.Width - x);
+        int h = Math.Min(bestH * step, area.Y + area.Height - y);
+        return w <= 0 || h <= 0 ? default : new Int32Rect(x, y, w, h);
+    }
+
+    /// <summary>桌面/任务栏不是可滚动目标：左上角落在这种地方时退回起手点找窗。</summary>
+    private static bool IsDesktopWindow(nint hwnd)
+    {
+        var cls = new System.Text.StringBuilder(64);
+        if (Win32.GetClassName(hwnd, cls, 64) <= 0) return false;
+        string name = cls.ToString();
+        return name is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
     }
 
     /// <summary>
@@ -295,12 +441,10 @@ public sealed class LongCaptureRunner : IDisposable
         // 拼接器认不出滚动量就整帧整帧往画布上贴——滚到底了还在自己拼就是它。
         // 所以统一把这些矩形填成恒定纯色：哈希稳了，长图里也只是一块纯色而不是我们的界面。
         // 压在选区底边的那条更干脆：告诉拼接器「这几行是自家像素」，从第一帧起就不进画布。
-        bool occluded = false;
         int reserved = 0;
         foreach (var rect in OccludingRects())
         {
             MaskRect(buffer, stride, _region, rect);
-            occluded = true;
             if (rect.Y + rect.Height >= _region.Y + _region.Height)
                 reserved = Math.Max(reserved, rect.Height);
         }
@@ -332,21 +476,21 @@ public sealed class LongCaptureRunner : IDisposable
             _bar.SetAutoScroll(false);
             // 一次都没长高过，那不是到底了，是这个页面没接住我们投的滚轮消息——两种情况得说得不一样。
             _bar.SetStatus(_stitcher.Height > _region.Height
-                ? "已滚到底，点「完成」收尾"
-                : "这个页面没接住自动滚动：自己滚一下，它照样接着拼");
+                ? "已到页面底部，点「完成」保存"
+                : "自动滚动未生效，请手动滚动页面");
         }
 
         if (_stitcher.IsFull)
         {
             _autoScroll = false;
             _bar.SetAutoScroll(false);
-            _bar.SetStatus("已到长度上限，点「完成」收尾");
+            // 上限不是恒定的 30000：宽度越大，按内存预算能拼的高度越小。说清楚具体数字，
+            // 别让人以为是「滚到底了」。
+            _bar.SetStatus($"已达到最大长度（{_stitcher.HeightLimit:N0} 像素），点「完成」保存");
         }
         else
         {
-            string occludeNote = reserved > 0 ? "（工具栏/预览压在选区底边：收尾时会补拍这一条）"
-                               : occluded ? "（自家悬浮窗压在选区里：长图里会留一块纯色）" : "";
-            _bar.SetStatus($"已拼接 {_stitcher.Height} 像素高{occludeNote}{_clipNote}");
+            _bar.SetStatus($"已拼接 {_stitcher.Height:N0} 像素 · 继续滚动页面");
         }
 
         _preview.UpdateStitch(_stitcher, _region);
@@ -548,7 +692,7 @@ public sealed class LongCaptureRunner : IDisposable
         if (image == null)
         {
             AbortFinish();
-            _bar.ShowResult("还没抓到任何一帧：先滚一段页面，再点完成", true);
+            _bar.ShowResult("还没有可复制的内容，请先滚动页面", true);
             return;
         }
         Record(image);
@@ -557,7 +701,7 @@ public sealed class LongCaptureRunner : IDisposable
         {
             // 复制没成就不收摊：拼接结果还在，重试和保存都点得到。
             AbortFinish();
-            _bar.ShowResult($"复制到剪贴板失败：{error}", true, "重试复制", FinishToClipboard);
+            _bar.ShowResult($"复制失败：{error}", true, "重试", FinishToClipboard);
             return;
         }
         _finishing = false;
@@ -572,7 +716,7 @@ public sealed class LongCaptureRunner : IDisposable
         if (image == null)
         {
             AbortFinish();
-            _bar.ShowResult("还没抓到任何一帧：先滚一段页面，再点保存", true);
+            _bar.ShowResult("还没有可保存的内容，请先滚动页面", true);
             return;
         }
         Record(image);
@@ -581,19 +725,27 @@ public sealed class LongCaptureRunner : IDisposable
         if (writeError != null)
         {
             AbortFinish();
-            _bar.ShowResult($"保存失败：{writeError}", true, "换个位置再存", FinishToFile);
+            _bar.ShowResult($"保存失败：{writeError}", true, "重新选择位置", FinishToFile);
             return;
         }
         if (path == null) { AbortFinish(); return; }   // 点了取消，长截图照旧接着拼
         _finishing = false;
         Close();
         _exitCapture();
+        bool copied = false;
+        string? copyError = null;
         if (App.Config.CopyAfterSave)
         {
-            var copyError = Exporter.TryCopyImage(image);
-            if (copyError != null) controller?.NotifyProblem("没能顺带复制", $"{copyError}；文件已经存好了");
+            copyError = Exporter.TryCopyImage(image);
+            if (copyError != null) Log.Write($"长截图保存→复制失败：{copyError}");
+            else
+            {
+                copied = true;
+                Log.Write("长截图保存→复制：成功");
+            }
         }
-        controller?.NotifySaved(path);
+        if (copyError == null) controller?.NotifySaved(path, copied);
+        else controller?.NotifyProblem("已保存，但未能复制", $"{copyError}；文件已经存好了");
     }
 
     private static void Record(BitmapSource image) =>
@@ -683,6 +835,7 @@ internal sealed class LongPreviewWindow : Window
         AllowsTransparency = true;
         Background = Brushes.Transparent;
         SizeToContent = SizeToContent.WidthAndHeight;
+        SizeChanged += (_, _) => Place();
 
         _image = new Image { Stretch = Stretch.Fill };
         _cursor = new Border
@@ -764,6 +917,8 @@ internal sealed class LongPreviewWindow : Window
         }
         _capPx = (int)Math.Min(_capDip, 1600);   // 位图 1px≈1DIP 就够看，再大只是白吃内存
         Show();
+        UpdateLayout();
+        Place();
         var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         Win32.SetWindowLong(hwnd, Win32.GWL_EXSTYLE,
             Win32.GetWindowLong(hwnd, Win32.GWL_EXSTYLE) | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW);
@@ -826,6 +981,7 @@ internal sealed class LongPreviewWindow : Window
                 _image.Width = _shortDip;
                 _image.Height = lenDip;
             }
+            UpdateLayout();   // 先把新尺寸量出来，下面 Place 才能拿 ActualWidth 算右缘/底缘
 
             // 蓝框：当前实时画面在整幅长图里的位置。取最后一帧对应的那一段（近似，够指路用）。
             int viewportLen = _horizontal ? region.Width : region.Height;
@@ -853,10 +1009,7 @@ internal sealed class LongPreviewWindow : Window
 
             // 右缘钉死、往左生长；纵向位置看安家在哪条暗带：下方暗带顶边固定，上方暗带底边固定往上长。
             // 压边模式钉在选区底边右角：右缘=选区右缘往里缩，底缘=选区底边（整条都在预留带里）。
-            double right = _inside ? _insideRightDip
-                                   : (_display.Bounds.X + _display.Bounds.Width) / _display.Scale;
-            Left = right - ActualWidth - EdgeMargin;
-            Top = _bottomAnchored ? _bottomDip - ActualHeight : _topDip;
+            Place();
         }
         catch (Exception ex)
         {
@@ -864,6 +1017,31 @@ internal sealed class LongPreviewWindow : Window
             Log.Error("长截图预览更新失败", ex);
             _cursor.Visibility = Visibility.Collapsed;
         }
+    }
+
+    /// <summary>
+    /// 按当前真实尺寸重新贴到右缘/底缘。SizeToContent 的窗口第一次算位置时 ActualWidth
+    /// 还是 0，若只在那时算一次，窗口随后长出来就会整块伸出屏幕右下角——每次尺寸变化都得重贴。
+    /// </summary>
+    private void Place()
+    {
+        if (_display == null) return;
+        double w = ActualWidth > 0 ? ActualWidth : DesiredSize.Width;
+        double h = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
+        if (w <= 0 || h <= 0) return;
+
+        double right = _inside ? _insideRightDip
+                               : (_display.Bounds.X + _display.Bounds.Width) / _display.Scale;
+        double left = right - w - EdgeMargin;
+        double top = _bottomAnchored ? _bottomDip - h : _topDip;
+
+        // 万一内容比暗带/屏幕还大，至少把整窗夹回本屏，别让右缘和底缘再跑出去。
+        double screenLeft = _display.Bounds.X / _display.Scale;
+        double screenTop = _display.Bounds.Y / _display.Scale;
+        double screenRight = (_display.Bounds.X + _display.Bounds.Width) / _display.Scale;
+        double screenBottom = (_display.Bounds.Y + _display.Bounds.Height) / _display.Scale;
+        Left = Math.Clamp(left, screenLeft + 4, Math.Max(screenLeft + 4, screenRight - w - 4));
+        Top = Math.Clamp(top, screenTop + 4, Math.Max(screenTop + 4, screenBottom - h - 4));
     }
 
     private void EnsureBitmap(int crossLen, int canvasStride)
@@ -973,6 +1151,7 @@ internal sealed class ToolbarWindow : Window
 {
     private readonly ToolbarStrip _strip;
     private readonly TextBlock _status;
+    private readonly Border _statusHost;
 
     public ToolbarWindow(CaptureSession session, LongCaptureRunner runner)
     {
@@ -986,6 +1165,7 @@ internal sealed class ToolbarWindow : Window
 
         _strip = new ToolbarStrip(session, session.Displays[0], ToolbarMode.LongCapture)
         {
+            HorizontalAlignment = HorizontalAlignment.Left,
             FinishInterceptor = mode =>
             {
                 if (mode == CopyMode.File) runner.FinishToFile();
@@ -1001,20 +1181,46 @@ internal sealed class ToolbarWindow : Window
         {
             FontSize = 11,
             Foreground = Theme.Brush(Theme.LoupeMuted),
-            Margin = new Thickness(8, 0, 8, 4),
-            Text = "滚动页面开始拼接"
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Text = "滚动页面，自动拼接长图"
         };
+        _statusHost = new Border
+        {
+            Background = Theme.Brush(Theme.BarBackground),
+            BorderBrush = Theme.Brush(Theme.BarBorder),
+            BorderThickness = new Thickness(1, 0, 1, 1),
+            CornerRadius = new CornerRadius(0, 0, 4, 4),
+            Padding = new Thickness(10, 4, 10, 5),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = _status
+        };
+        // 状态行跟工具栏同宽：文案再长也不许把菜单条横向撑开。
+        _strip.SizeChanged += (_, _) => SyncStatusWidth();
 
         var stack = new StackPanel();
         stack.Children.Add(_strip);
-        stack.Children.Add(_status);
+        stack.Children.Add(_statusHost);
         Content = stack;
     }
+
+    private void SyncStatusWidth()
+    {
+        double width = _strip.ActualWidth;
+        if (width > 0) _statusHost.Width = width;
+    }
+
+    /// <summary>自检用：状态行不能反过来撑宽工具栏。</summary>
+    internal double StripWidthForTest => _strip.ActualWidth;
+    internal double WindowWidthForTest => ActualWidth;
+    internal string StatusTextForTest => _status.Text;
 
     public void ShowBar(IReadOnlyList<Display> displays, Int32Rect region, double scale)
     {
         Show();
         UpdateLayout();   // SizeToContent 的实际高宽要等一轮布局才有，否则落位全程按 0 算
+        SyncStatusWidth();
+        UpdateLayout();   // 状态行贴到工具栏同宽后，窗口宽度才是最终值
         var display = displays.FirstOrDefault(d => d.Contains(region.X + region.Width / 2, region.Bottom())) ?? displays[0];
         double w = ActualWidth > 0 ? ActualWidth : 420;
         double left = (region.X + region.Width / 2d - display.Bounds.X) / display.Scale - w / 2;

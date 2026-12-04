@@ -23,8 +23,8 @@ public readonly record struct Chord(uint Modifiers, uint Vk, string Text)
             }
         }
 
-        if (vk == 0) throw new FormatException($"无法识别的组合键：{text}");
-        if (mods == 0) throw new FormatException($"组合键至少要带一个修饰键：{text}");
+        if (vk == 0) throw new FormatException($"无法识别快捷键：{text}");
+        if (mods == 0) throw new FormatException($"快捷键必须包含至少一个修饰键：{text}");
         return new Chord(mods, vk, text);
     }
 
@@ -101,14 +101,14 @@ internal static class ChordProbe
         {
             if (string.IsNullOrWhiteSpace(name)) continue;
             if (System.Diagnostics.Process.GetProcessesByName(name.Trim()).Length == 0) continue;
-            return (true, $"{name} 正在运行：按 {chord.Text} 先给 {name}；{name} 连着几次都没接（比如它的截图热键被关了），就改由我们截图");
+            return (true, $"{name} 正在运行：按下 {chord.Text} 时，将优先由 {name} 响应；若 {name} 连续多次未响应，LikeShot 将接管该快捷键。");
         }
 
         if (heldByUs)
-            return (false, $"这个键现在就是我们自己在接：按 {chord.Text} 出我们的截图");
+            return (false, $"当前由 LikeShot 使用：按下 {chord.Text} 将启动截图。");
 
         return IsFree(chord)
-            ? (false, $"没人注册这个键：按 {chord.Text} 就是我们的截图")
-            : (true, $"这个键已被其它程序注册：按下去不会是我们的截图，建议换一个");
+            ? (false, $"快捷键可用：按下 {chord.Text} 将启动截图。")
+            : (true, "快捷键已被其他程序占用，建议更换。");
     }
 }

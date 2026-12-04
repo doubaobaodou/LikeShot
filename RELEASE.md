@@ -6,9 +6,8 @@
 
 - 三段式 `0.1.x`，**最后一段每次发版 +1**，不跳号、不回退、不搞分支版本
 - 升到 `0.2.0` / `1.0.0` 的门槛留给将来：配置文件或历史库出现破坏性变更、功能面整体定稿
-- 版本号改**两处**，必须同步：
-  - `src/LikeShot/LikeShot.csproj` 的 `<Version>`
-  - `pack.cmd` 里的默认 `set VER=`
+- 版本号只有**一处**：`src/LikeShot/LikeShot.csproj` 的 `<Version>`；`pack.cmd` 自己读，
+  不再有第二处要同步
 - 改完单独提交一个 `chore: 版本到 x.y.z`，和功能提交分开
 
 ## 发版前检查清单
@@ -20,23 +19,24 @@
 子模式一律 `--selftest --xxx` 两个参数一起给，只给 `--xxx` 会当普通启动挂着不退。
 
 - [ ] `dotnet build` 零错误
-- [ ] `LikeShot.exe --selftest` 全绿（选区 → 标注 → 导出 → 撤销 → 历史入库 → 拼接三场景）
-- [ ] 动过热键、仲裁、让位名单 → `--selftest --hotkeytest` 必跑
+- [ ] `LikeShot.exe --selftest` 全绿（选区 → 标注 → 导出 → 撤销 → 历史入库 → 拼接三场景 → 工具栏归属/落位）
+- [ ] `LikeShot.exe --selftest --historytest` 全绿（后台入库、淘汰、搜索、重开）
+- [ ] 动过热键、仲裁、让位名单 → `--selftest --hotkeytest` 必跑（先退出本机托盘里跑着的 LikeShot，不然测的是它占着键）
 - [ ] 动过设置窗口 → `--selftest --settingstest` 必跑
-- [ ] 动过更新检测 → `--selftest` 里的版本比较/解析探针必绿；真机上点一次「检查更新」确认能连 GitHub
-- [ ] 动过长截图、拼接、首拍安顿 → `--selftest --longtest` 必跑（约一分钟，滚真页面；开头残影黑块、选区底边被工具栏压住的那一段、选区跨两个窗口时裁进指针下那一个、成品逐行不重不漏都在里面）
+- [ ] 动过更新检测 → `--selftest` 里的版本比较/解析、`.sha256` 解析探针必绿；真机上点一次「检查更新」确认能连 GitHub
+- [ ] 动过长截图、拼接、首拍安顿 → `--selftest --longtest` 必跑（约一分钟，滚真页面；开头残影黑块、选区底边被工具栏压住的那一段、选区跨两个窗口（并排/上下叠窗）时裁进起手点所在那一扇、成品逐行不重不漏都在里面）
 - [ ] 动过 UI：无头回归三件跑一遍（sessiontest / pintest / traytest），渲染出来的 PNG 目检一眼
 - [ ] **修 bug 必须带回归探针**：会话级探针进 SelfTest，输入级的进无头工具（真实鼠标消息驱动），以后谁改回去当场报警
 - [ ] 新增键盘交互过一遍三处守卫：截图层 `OnKeyDownLocal`、钉图窗 `KeyDown`、历史页 `OnHistoryKeyDown`——任何一处都要先让输入框（文字编辑框、RGB 输入框、搜索框）优先
 - [ ] 改过导出/收摊流程 → 顺带确认 `Abort()` 里 GC 压堆和工作集回收还在
-- [ ] 版本号两处已改、全部提交已推送
+- [ ] 版本号一处已改（csproj），全部提交已推送；CI 的 Self test 步骤绿
 
 ## 打包与发布
 
-打包一次出三个文件（`pack.cmd` 负责全部，需要 Inno Setup 出安装器，没有它只出两个 zip 并跳过）：
+打包一次出三个文件（`pack.cmd` 负责全部，版本号从 csproj 读，需要 Inno Setup 出安装器，没有它只出两个 zip 并跳过）：
 
 ```
-pack.cmd <版本号>
+pack.cmd            （版本号读 csproj；临时覆盖才写 pack.cmd <版本号>）
 ```
 
 产出（`dist\` 下）：
@@ -46,14 +46,17 @@ pack.cmd <版本号>
 | `LikeShot-<版本>-win-x64-setup.exe` | 安装器，主推资产 |
 | `LikeShot-<版本>-win-x64-selfcontained.zip` | 免安装绿色版，主资产之一 |
 | `LikeShot-<版本>-win-x64-portable.zip` | 需要 .NET 8 桌面运行时的轻量版 |
+| 上面每个文件同名的 `.sha256` | 给更新器和手动下载核对用，必须一起上传 |
+
+安装器下载完，程序会去找 `<安装器名>.sha256` 核对；资产没传，这一版就只能跳过校验。
 
 发布步骤按顺序：
 
 1. `git tag v<版本号>` 然后 `git push origin v<版本号>`
 2. 版本说明写进临时文件（模板见下），语言中文
-3. `gh release create v<版本号> <三个文件> --title "v<版本号>" --notes-file <说明文件>`
+3. `gh release create v<版本号> <三个文件> <三个 .sha256> --title "v<版本号>" --notes-file <说明文件>`
    - **标题只写版本号**，不加形容词、不加破折号短句——说明写进 notes 里
-   - 三个资产都传，顺序 setup 在前
+   - 三个二进制资产和它们的 `.sha256` 都传，顺序 setup 在前；漏传校验文件，更新器就只能跳过校验
 4. 发布完删掉旧 release 和旧 tag，**永远只留最新一个**：
    `gh release delete v<旧版本号> --yes --cleanup-tag`（逐个旧版本执行）
 5. 重启本机跑着的 LikeShot 用新构建，肉眼过一遍核心路径（热键 → 框选 → 标注 → 完成）
