@@ -1,0 +1,287 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Threading;
+using LikeShot.Capture;
+
+namespace LikeShot.UI;
+
+/// <summary>
+/// 设置页的导航过渡：页面按左侧导航的上下顺序进出，同时做淡入淡出和反向模糊。
+/// 每个页面都拿自己的位图效果，不能用同一份 Effect 去改两个页面——那样只能得到同向的模糊。
+/// </summary>
+public sealed partial class SettingsWindow
+{
+    private const double PageTransitionOffset = 30;
+    private const double PageTransitionBlur = 6;
+    private static readonly TimeSpan PageTransitionDuration = TimeSpan.FromMilliseconds(240);
+
+    private readonly Dictionary<FrameworkElement, TranslateTransform> _pageTranslations = [];
+    private readonly Dictionary<FrameworkElement, BlurEffect> _pageBlurEffects = [];
+    private DispatcherTimer? _pageTransitionTimer;
+    private bool _pageTransitionActive;
+    private FrameworkElement? _transitionFrom;
+    private FrameworkElement? _transitionTo;
+    private int _transitionFromIndex = -1;
+
+    private static bool PageAnimationsEnabled => SystemParameters.ClientAreaAnimation;
+
+    internal bool PageAnimationsEnabledForTest => PageAnimationsEnabled;
+    internal bool PageTransitionActiveForTest => _pageTransitionActive;
+    internal int VisiblePageCountForTest => _pages.Count(page => page.Visibility == Visibility.Visible);
+
+    internal double PageOpacityForTest(int index) => _pages[index].Opacity;
+
+    internal double PageOffsetForTest(int index) =>
+        _pageTranslations.TryGetValue(_pages[index], out var translation) ? translation.Y : 0;
+
+    internal double PageBlurForTest(int index) =>
+        _pages[index].Effect is BlurEffect blur ? blur.Radius : 0;
+
+    private bool IsLeavingHistoryTransition =>
+        _pageTransitionActive && _transitionFromIndex == HistorySectionIndex && _transitionFrom != null;
+
+    private void UpdateNavSelection(int index)
+    {
+        for (int i = 0; i < _navItems.Count; i++) _navItems[i].Selected = i == index;
+    }
+
+    private TranslateTransform TranslationFor(FrameworkElement page)
+    {
+        if (_pageTranslations.TryGetValue(page, out var existing)) return existing;
+
+        if (page.RenderTransform is TranslateTransform direct)
+        {
+            _pageTranslations[page] = direct;
+            return direct;
+        }
+
+        var group = new TransformGroup();
+        if (page.RenderTransform != null && page.RenderTransform != Transform.Identity)
+            group.Children.Add(page.RenderTransform);
+        var translation = new TranslateTransform();
+        group.Children.Add(translation);
+        page.RenderTransform = group;
+        _pageTranslations[page] = translation;
+        return translation;
+    }
+
+    private BlurEffect BlurFor(FrameworkElement page)
+    {
+        if (_pageBlurEffects.TryGetValue(page, out var blur))
+        {
+            page.Effect = blur;
+            return blur;
+        }
+
+        blur = new BlurEffect
+        {
+            Radius = 0,
+            KernelType = KernelType.Gaussian,
+            RenderingBias = RenderingBias.Performance
+        };
+        _pageBlurEffects[page] = blur;
+        page.Effect = blur;
+        return blur;
+    }
+
+    private void ResetPageVisual(FrameworkElement page)
+    {
+        page.BeginAnimation(UIElement.OpacityProperty, null);
+        page.Opacity = 1;
+        if (_pageTranslations.TryGetValue(page, out var translation))
+        {
+            translation.BeginAnimation(TranslateTransform.YProperty, null);
+            translation.Y = 0;
+        }
+        if (_pageBlurEffects.TryGetValue(page, out var cached))
+        {
+            cached.BeginAnimation(BlurEffect.RadiusProperty, null);
+            cached.Radius = 0;
+        }
+        else if (page.Effect is BlurEffect existing)
+        {
+            existing.BeginAnimation(BlurEffect.RadiusProperty, null);
+            existing.Radius = 0;
+        }
+    }
+
+    private void ShowPageImmediate(int index)
+    {
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            var page = _pages[i];
+            ResetPageVisual(page);
+            page.Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
+            Panel.SetZIndex(page, 0);
+        }
+    }
+
+    private void BeginPageTransition(int previous, int index)
+    {
+        var from = _pages[previous];
+        var to = _pages[index];
+        _transitionFrom = from;
+        _transitionTo = to;
+        _transitionFromIndex = previous;
+
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            if (i == previous || i == index) continue;
+            _pages[i].Visibility = Visibility.Collapsed;
+            ResetPageVisual(_pages[i]);
+        }
+
+        from.Visibility = Visibility.Visible;
+        to.Visibility = Visibility.Visible;
+        Panel.SetZIndex(from, 0);
+        Panel.SetZIndex(to, 1);
+
+        var fromTranslation = TranslationFor(from);
+        var toTranslation = TranslationFor(to);
+        // 同一个页面复用同一个 BlurEffect。每次过渡都 new 一个会留下 WPF 渲染表面，
+        // 连续切页时任务管理器里的提交内存会一路增长。
+        var fromBlur = BlurFor(from);
+        var toBlur = BlurFor(to);
+        fromBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+        toBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+        fromBlur.Radius = 0;
+        toBlur.Radius = PageTransitionBlur;
+
+        var distance = Math.Abs(index - previous);
+        var direction = Math.Sign(index - previous);
+        var offset = PageTransitionOffset + Math.Min(24, Math.Max(0, distance - 1) * 6);
+        var easing = new CubicEase { EasingMode = EasingMode.EaseInOut };
+
+        from.Opacity = 1;
+        fromTranslation.Y = 0;
+        to.Opacity = 0;
+        toTranslation.Y = direction * offset;
+
+        // 每个属性单独 BeginAnimation，不把页面对象和 Transform/Effect 混进一个 Storyboard。
+        // 页面的 Opacity 可以走 Storyboard，但 Freezable 目标在部分 WPF 组合下不会跟着时钟走。
+        from.BeginAnimation(UIElement.OpacityProperty, Animate(1, 0, easing));
+        to.BeginAnimation(UIElement.OpacityProperty, Animate(0, 1, easing));
+        fromTranslation.BeginAnimation(TranslateTransform.YProperty, Animate(0, -direction * offset, easing));
+        toTranslation.BeginAnimation(TranslateTransform.YProperty, Animate(direction * offset, 0, easing));
+        fromBlur.BeginAnimation(BlurEffect.RadiusProperty, Animate(0, PageTransitionBlur, easing));
+        toBlur.BeginAnimation(BlurEffect.RadiusProperty, Animate(PageTransitionBlur, 0, easing));
+
+        _pageTransitionActive = true;
+        _pageTransitionTimer ??= new DispatcherTimer { Interval = PageTransitionDuration };
+        _pageTransitionTimer.Stop();
+        _pageTransitionTimer.Tick -= OnPageTransitionTick;
+        _pageTransitionTimer.Tick += OnPageTransitionTick;
+        _pageTransitionTimer.Start();
+    }
+
+    private static DoubleAnimation Animate(double from, double to, IEasingFunction easing) =>
+        new(from, to, new Duration(PageTransitionDuration))
+        {
+            EasingFunction = easing,
+            FillBehavior = FillBehavior.HoldEnd
+        };
+
+    private void OnPageTransitionTick(object? sender, EventArgs e)
+    {
+        _pageTransitionTimer?.Stop();
+        int fromIndex = _transitionFromIndex;
+        FinishPageTransition(runCleanup: true);
+        // 模糊效果会给 WPF 渲染线程留下一块中间表面；每段过渡后顺手压一次，
+        // 否则连续切页时任务管理器里的工作集会停在动画峰值上。
+        // 离开历史页的收尾已经会压一次，这里不重复。
+        if (fromIndex != HistorySectionIndex) CaptureController.ScheduleSettle();
+    }
+
+    /// <summary>
+    /// 结束当前过渡。切换得太快时，先把上一段收干净，再从当前页开始下一段；
+    /// 不能把上一段的对象留在 Opacity/Effect 动画里，否则后面的页面会继承一帧脏状态。
+    /// </summary>
+    private void FinishPageTransition(bool runCleanup)
+    {
+        _pageTransitionTimer?.Stop();
+        bool wasActive = _pageTransitionActive;
+        _pageTransitionActive = false;
+
+        var from = _transitionFrom;
+        var to = _transitionTo;
+        int fromIndex = _transitionFromIndex;
+        _transitionFrom = null;
+        _transitionTo = null;
+        _transitionFromIndex = -1;
+
+        if (from != null)
+        {
+            from.BeginAnimation(UIElement.OpacityProperty, null);
+            from.Opacity = 1;
+            if (_pageTranslations.TryGetValue(from, out var fromTranslation))
+            {
+                fromTranslation.BeginAnimation(TranslateTransform.YProperty, null);
+                fromTranslation.Y = 0;
+            }
+            if (_pageBlurEffects.TryGetValue(from, out var fromBlur))
+            {
+                fromBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                fromBlur.Radius = 0;
+            }
+            from.Visibility = Visibility.Collapsed;
+        }
+        if (to != null)
+        {
+            to.BeginAnimation(UIElement.OpacityProperty, null);
+            to.Opacity = 1;
+            if (_pageTranslations.TryGetValue(to, out var toTranslation))
+            {
+                toTranslation.BeginAnimation(TranslateTransform.YProperty, null);
+                toTranslation.Y = 0;
+            }
+            if (_pageBlurEffects.TryGetValue(to, out var toBlur))
+            {
+                toBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                toBlur.Radius = 0;
+            }
+            Panel.SetZIndex(to, 0);
+        }
+
+        if (wasActive && runCleanup && fromIndex >= 0) OnPageLeaveEnd(fromIndex);
+    }
+
+    /// <summary>离开历史页的开始部分：预览窗不该跟着页面一起飞出屏幕，先收掉。</summary>
+    private void OnPageLeaveBegin(int previous)
+    {
+        if (previous != HistorySectionIndex) return;
+        CancelHistoryPreviewTimer();
+        _historyPreview?.Close();
+        _historyPreview = null;
+    }
+
+    /// <summary>离开历史页的收尾部分：等位移动画走完再摘缩略图，旧页面才不会在半路变成空白。</summary>
+    private void OnPageLeaveEnd(int previous)
+    {
+        if (previous != HistorySectionIndex) return;
+        SuspendHistoryThumbs();
+        ReleaseHistoryVisuals();
+        CaptureController.ScheduleSettle();
+    }
+
+    private void OnPageShown(int index)
+    {
+        if (index == HistorySectionIndex) EnsureHistoryReady();
+    }
+
+    private void OnWindowClosed()
+    {
+        if (_pageTransitionActive || _transitionFrom != null) FinishPageTransition(runCleanup: false);
+        foreach (var page in _pages)
+        {
+            if (_pageBlurEffects.TryGetValue(page, out var blur))
+            {
+                blur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                page.Effect = null;
+            }
+        }
+        _pageBlurEffects.Clear();
+    }
+}

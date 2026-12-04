@@ -1437,6 +1437,60 @@ public static class SelfTest
             log.AppendLine($"进页面：卡片={win.HistoryCardCount} 计数「{win.HistoryCountTextForTest}」");
             ExpectSame("进历史页看到的卡片数就是库里的张数", win.HistoryCardCount, 6);
 
+            // 页面来回切不能反复造卡片。以前每进一次历史页都重建 132 张卡和缩略图，
+            // 任务管理器里的内存会跟着来回切一路往上跳。
+            int refreshAfterOpen = win.HistoryRefreshCountForTest;
+            await Task.Delay(300);
+
+            win.SelectSection(0);
+            if (win.PageAnimationsEnabledForTest)
+            {
+                await Task.Delay(80);
+                log.AppendLine($"切页过渡：旧页淡出={win.PageOpacityForTest(LikeShot.UI.SettingsWindow.HistorySectionIndex):0.##} " +
+                               $"新页淡入={win.PageOpacityForTest(0):0.##} " +
+                               $"旧页位移={win.PageOffsetForTest(LikeShot.UI.SettingsWindow.HistorySectionIndex):0.#} " +
+                               $"新页位移={win.PageOffsetForTest(0):0.#} " +
+                               $"旧页模糊={win.PageBlurForTest(LikeShot.UI.SettingsWindow.HistorySectionIndex):0.#} " +
+                               $"新页模糊={win.PageBlurForTest(0):0.#} 在演={win.PageTransitionActiveForTest} " +
+                               $"可见页={win.VisiblePageCountForTest}");
+                Expect("过渡中旧页应淡出", win.PageOpacityForTest(LikeShot.UI.SettingsWindow.HistorySectionIndex) < 0.99);
+                Expect("过渡中新页应淡入", win.PageOpacityForTest(0) > 0.01);
+                Expect("从下往上切时新页应从上方进入", win.PageOffsetForTest(0) < -2);
+                Expect("从下往上切时旧页应向下退出", win.PageOffsetForTest(LikeShot.UI.SettingsWindow.HistorySectionIndex) > 2);
+                Expect("旧页应逐渐变模糊", win.PageBlurForTest(LikeShot.UI.SettingsWindow.HistorySectionIndex) > 0.5);
+                Expect("新页应从模糊恢复到清晰", win.PageBlurForTest(0) > 0.5);
+                Expect("过渡中旧新两页都要在画面上", win.VisiblePageCountForTest >= 2);
+            }
+
+            await Task.Delay(320);   // 等页面过渡收尾，缩略图在旧页面演完才摘
+            ExpectSame("过渡结束后只留当前页", win.VisiblePageCountForTest, 1);
+            ExpectSame("过渡结束后旧页不应残留模糊", win.PageBlurForTest(LikeShot.UI.SettingsWindow.HistorySectionIndex), 0);
+            log.AppendLine($"离开历史页：视觉卡片={win.HistoryVisualCardCountForTest} 计数={win.HistoryCardCount} 缩略图还挂在控件上={win.HistoryThumbSourceCountForTest}");
+            ExpectSame("离开历史页要拆掉卡片视觉树", win.HistoryVisualCardCountForTest, 0);
+            ExpectSame("离开历史页要把缩略图从控件上摘掉", win.HistoryThumbSourceCountForTest, 0);
+            win.SelectSection(LikeShot.UI.SettingsWindow.HistorySectionIndex);
+            await Task.Delay(200);
+            log.AppendLine($"来回切页：刷新次数 {refreshAfterOpen} → {win.HistoryRefreshCountForTest} 视觉卡片={win.HistoryVisualCardCountForTest}");
+            // 离开历史页会把卡片视觉树整棵拆掉，回来必须重新建一次再显示，
+            // 这是用一次很短的刷新换掉隐藏页长期占着的几十 MB。
+            ExpectSame("切回历史页要恢复卡片", win.HistoryVisualCardCountForTest, 6);
+            Expect("离开历史页后切回来应重建一次卡片", win.HistoryRefreshCountForTest > refreshAfterOpen);
+
+            win.HistoryPreviewForTest(0);
+            await Task.Delay(300);
+            double zoomBefore = win.HistoryPreviewZoomForTest;
+            win.HistoryPreviewZoomInForTest();
+            double zoomAfter = win.HistoryPreviewZoomForTest;
+            log.AppendLine($"单击预览：打开={win.HistoryPreviewOpenForTest} 缩放 {zoomBefore:0.##} → {zoomAfter:0.##}");
+            Expect("单击历史卡片要打开预览窗", win.HistoryPreviewOpenForTest);
+            Expect("预览窗要能放大", zoomAfter > zoomBefore);
+            string previewShot = Path.Combine(dir, "history-preview.png");
+            string? previewError = RenderWindowToFile(win.HistoryPreviewWindowForTest, previewShot);
+            log.AppendLine($"预览取证：{previewError ?? "已渲染 " + previewShot}");
+            win.HistoryPreviewFitForTest();
+            win.HistoryPreviewCloseForTest();
+            await Task.Delay(100);
+
             win.HistorySourceForTest(HistoryStore.SourcePin);
             log.AppendLine($"来源筛「钉图」：卡片={win.HistoryCardCount} 空态在不在={win.HistoryShowsEmptyNote}");
             ExpectSame("筛一个没有的来源，卡片该空", win.HistoryCardCount, 0);
@@ -1491,6 +1545,19 @@ public static class SelfTest
             log.AppendLine($"清空后：卡片={win.HistoryCardCount} 空态在不在={win.HistoryShowsEmptyNote}");
             ExpectSame("清空之后卡片该空", win.HistoryCardCount, 0);
             Expect("清空之后要把空态那句话说出来", win.HistoryShowsEmptyNote);
+
+            // 历史页藏在别的页下面时，入库只该记脏；回到历史页再一次性刷新。
+            win.SelectSection(0);
+            int hiddenRefresh = win.HistoryRefreshCountForTest;
+            store.Add(TestTile(520, 300, 99), HistoryStore.SourceCapture);
+            await Task.Delay(350);
+            log.AppendLine($"隐藏页入库：刷新次数 {hiddenRefresh} → {win.HistoryRefreshCountForTest}");
+            ExpectSame("历史页隐藏时入库不重建卡片", win.HistoryRefreshCountForTest, hiddenRefresh);
+            win.SelectSection(LikeShot.UI.SettingsWindow.HistorySectionIndex);
+            await Task.Delay(350);
+            log.AppendLine($"回到历史页：卡片={win.HistoryCardCount} 刷新次数={win.HistoryRefreshCountForTest}");
+            Expect("回到历史页要收进隐藏期间的新图", win.HistoryRefreshCountForTest > hiddenRefresh);
+            ExpectSame("回到历史页后应该看到新入库的一张", win.HistoryCardCount, 1);
         }
         catch (Exception ex)
         {

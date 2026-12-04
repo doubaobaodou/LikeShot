@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using LikeShot.Capture;
 using LikeShot.Shell;
 
@@ -17,6 +18,10 @@ public sealed partial class SettingsWindow
 {
     private const double HistoryCardWidth = 160;
     private const double HistoryThumbHeight = 96;
+    private const int HistoryThumbBatch = 24;
+    // 132 张卡片哪怕缩略图不挂，卡片自己的 Border/TextBlock/星标也是一整棵视觉树。
+    // 先铺一屏多一点，滚到底再分批补，首屏和隐藏态都不再为看不见的条目付钱。
+    private const int HistoryRenderBatch = 30;
 
     private readonly TextBox _historySearch = new();
     private readonly PillGroup<string> _historySource = new(
@@ -33,11 +38,25 @@ public sealed partial class SettingsWindow
     private readonly TextBlock _historyWarning = new();
     private readonly Border _historyBatch = new();
     private readonly TextBlock _historyBatchText = new();
+    private ScrollViewer? _historyScroll;
     private readonly Dictionary<string, Border> _historyCards = new();
     private readonly Dictionary<string, Image> _historyThumbs = new();
     private readonly HashSet<string> _historySelected = new();
     private List<HistoryEntry> _historyShown = [];
+    private int _historyRenderedCount;
+    private Button? _historyMore;
     private int _historyLoadSeq;
+    private int _historyShownVersion = -1;
+    private int _historyRefreshCount;
+    private bool _historyDirty = true;
+    private bool _historyRefreshQueued;
+    private int _currentSection = -1;
+    private readonly DispatcherTimer _historyPreviewTimer = new()
+    {
+        Interval = TimeSpan.FromMilliseconds(260)
+    };
+    private HistoryEntry? _historyPreviewPending;
+    private HistoryPreviewWindow? _historyPreview;
 
     /// <summary>托盘菜单「历史截图…」要从这一页进来，序号只在这儿定死一次。</summary>
     internal const int HistorySectionIndex = 4;
@@ -50,7 +69,17 @@ public sealed partial class SettingsWindow
         Closed += (_, _) =>
         {
             HistoryStore.Shared.Changed -= OnHistoryStoreChanged;
+            CancelHistoryPreviewTimer();
+            _historyPreview?.Close();
+            _historyPreview = null;
+            SuspendHistoryThumbs();
+            ReleaseHistoryVisuals();
             HistoryStore.Shared.ClearThumbCache();
+        };
+        _historyPreviewTimer.Tick += (_, _) =>
+        {
+            _historyPreviewTimer.Stop();
+            if (_historyPreviewPending is HistoryEntry pending) OpenHistoryPreview(pending);
         };
         PreviewKeyDown += OnHistoryKeyDown;
         _historySource.Select("全部");
@@ -138,6 +167,13 @@ public sealed partial class SettingsWindow
         header.Children.Add(_historyWarning);
         header.Children.Add(new Border { Height = 8 });
 
+        _historyMore = StandardButton("加载更多");
+        _historyMore.Width = HistoryCardWidth - 8;
+        _historyMore.Height = 34;
+        _historyMore.Margin = new Thickness(0, 0, 8, 8);
+        _historyMore.Visibility = Visibility.Collapsed;
+        _historyMore.Click += (_, _) => RenderHistoryBatch();
+
         var grid = new ScrollViewer
         {
             Content = _historyGrid,
@@ -145,6 +181,10 @@ public sealed partial class SettingsWindow
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Margin = new Thickness(0, 0, 4, 12)
         };
+        grid.ScrollChanged += OnHistoryScrollChanged;
+        grid.Loaded += (_, _) => UpdateHistoryThumbWindow();
+        grid.SizeChanged += (_, _) => UpdateHistoryThumbWindow();
+        _historyScroll = grid;
 
         var dock = new DockPanel { Margin = new Thickness(28, 16, 24, 0) };
         DockPanel.SetDock(header, Dock.Top);
@@ -223,12 +263,41 @@ public sealed partial class SettingsWindow
 
     // ---------- 列表 ----------
 
-    private void OnHistoryStoreChanged() => Dispatcher.BeginInvoke(RefreshHistory);
+    private bool IsHistoryVisible => _currentSection == HistorySectionIndex;
+
+    private void OnHistoryStoreChanged()
+    {
+        _historyDirty = true;
+        // 历史页没露出来时只记脏，不重建卡片。以前每次入库都顺手刷一遍隐藏页，
+        // 132 张缩略图加上一整页控件会在用户看不见的地方反复分配。
+        if (!IsHistoryVisible)
+        {
+            // 正在从历史页滑出去时先别摘图，旧页面还要再演完这 240ms；
+            // 等过渡收尾再 Suspend，避免画面在半路突然变空。
+            if (!IsLeavingHistoryTransition) SuspendHistoryThumbs();
+            return;
+        }
+        if (_historyRefreshQueued) return;
+        _historyRefreshQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            _historyRefreshQueued = false;
+            if (IsHistoryVisible && _historyDirty) RefreshHistory();
+        }));
+    }
 
     private void RefreshHistory()
     {
+        if (!IsHistoryVisible)
+        {
+            _historyDirty = true;
+            if (!IsLeavingHistoryTransition) SuspendHistoryThumbs();
+            return;
+        }
+
         var store = HistoryStore.Shared;
         bool favoritesOnly = _historyFavoritesOnly.IsChecked == true;
+        int version = store.Version;
         var all = store.Entries;
         var shown = all
             .Where(e => HistoryStore.Matches(e, _historySearch.Text, _historySource.Selected, favoritesOnly))
@@ -237,16 +306,137 @@ public sealed partial class SettingsWindow
             .ToList();
 
         _historySelected.RemoveWhere(id => !shown.Any(e => e.Id == id));
+        // 先把旧图从 Image 上摘掉，再拆视觉树；否则 WPF 还会替这些已经不在页面上的
+        // 位图保留引用，来回切几趟历史页，任务管理器里的数字就一路往上走。
+        foreach (var image in _historyThumbs.Values) image.Source = null;
         _historyGrid.Children.Clear();
         _historyCards.Clear();
         _historyThumbs.Clear();
-        foreach (var entry in shown) _historyGrid.Children.Add(HistoryCard(entry));
-        if (shown.Count == 0) _historyGrid.Children.Add(HistoryEmptyNote(all.Count));
+        _historyRenderedCount = 0;
         _historyShown = shown;
+        if (shown.Count == 0)
+        {
+            _historyGrid.Children.Add(HistoryEmptyNote(all.Count));
+        }
+        else
+        {
+            RenderHistoryBatch();
+        }
+        _historyShownVersion = version;
+        _historyDirty = false;
+        _historyRefreshCount++;
 
         int seq = ++_historyLoadSeq;
-        _ = LoadThumbsAsync(seq, shown);
+        // 先解视口附近的一批缩略图，剩下的滚到附近再解；
+        // 132 张一次性解到内存里，光是位图就能占几十 MB。
+        _ = LoadThumbsAsync(seq, shown.Take(Math.Min(HistoryThumbBatch, shown.Count)).ToList());
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateHistoryThumbWindow));
         UpdateHistoryChrome(all);
+    }
+
+    /// <summary>卡片分页铺：一次只建 30 张，滚到底或点「加载更多」再补下一批。</summary>
+    private void RenderHistoryBatch()
+    {
+        if (_historyShown.Count == 0) return;
+        int target = Math.Min(_historyShown.Count, _historyRenderedCount + HistoryRenderBatch);
+        for (int i = _historyRenderedCount; i < target; i++)
+            _historyGrid.Children.Add(HistoryCard(_historyShown[i]));
+        _historyRenderedCount = target;
+
+        if (_historyMore != null)
+        {
+            _historyGrid.Children.Remove(_historyMore);
+            if (_historyRenderedCount < _historyShown.Count)
+            {
+                _historyMore.Content = $"加载更多（还剩 {_historyShown.Count - _historyRenderedCount} 张）";
+                _historyMore.Visibility = Visibility.Visible;
+                _historyGrid.Children.Add(_historyMore);
+            }
+            else
+            {
+                _historyMore.Visibility = Visibility.Collapsed;
+            }
+        }
+    }
+
+    /// <summary>切回历史页：库没变就复用现有卡片，只把离开时摘掉的缩略图重新挂上。</summary>
+    private void EnsureHistoryReady()
+    {
+        int version = HistoryStore.Shared.Version;
+        if (_historyDirty || _historyShownVersion != version || _historyCards.Count == 0)
+        {
+            RefreshHistory();
+            return;
+        }
+
+        bool missing = _historyThumbs.Count == 0 ||
+                       _historyThumbs.Values.Any(image => image.Source == null);
+        if (!missing) return;
+        _ = LoadThumbsAsync(++_historyLoadSeq,
+            _historyShown.Take(Math.Min(HistoryThumbBatch, _historyShown.Count)).ToList());
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateHistoryThumbWindow));
+    }
+
+    /// <summary>离开历史页或库在后台变化时，把缩略图从控件上摘掉并停掉未完成的解码。</summary>
+    private void SuspendHistoryThumbs()
+    {
+        ++_historyLoadSeq;
+        foreach (var image in _historyThumbs.Values) image.Source = null;
+        HistoryStore.Shared.ClearThumbCache();
+    }
+
+    /// <summary>
+    /// 彻底拆掉历史页的卡片视觉树。缩略图摘掉只放掉位图，132 张卡片本身
+    /// 还挂着一整棵控件树；离开历史页后不应该继续占着这部分内存。
+    /// </summary>
+    private void ReleaseHistoryVisuals()
+    {
+        foreach (var image in _historyThumbs.Values) image.Source = null;
+        _historyGrid.Children.Clear();
+        _historyCards.Clear();
+        _historyThumbs.Clear();
+        _historyDirty = true;
+        _historyShownVersion = -1;
+    }
+
+    private void ScheduleHistoryPreview(HistoryEntry entry)
+    {
+        CancelHistoryPreviewTimer();
+        _historyPreviewPending = entry;
+        _historyPreviewTimer.Start();
+    }
+
+    private void CancelHistoryPreviewTimer()
+    {
+        _historyPreviewTimer.Stop();
+        _historyPreviewPending = null;
+    }
+
+    private void OpenHistoryPreview(HistoryEntry entry)
+    {
+        CancelHistoryPreviewTimer();
+        if (_historyPreview is { IsVisible: true })
+        {
+            _historyPreview.Close();
+            _historyPreview = null;
+        }
+
+        var image = HistoryStore.Shared.LoadPreview(entry);
+        if (image == null)
+        {
+            _status.Text = "该文件已不在历史记录中，无法预览。";
+            RefreshHistory();
+            return;
+        }
+
+        var preview = new HistoryPreviewWindow(entry, image, this, HistoryReplay);
+        _historyPreview = preview;
+        preview.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_historyPreview, preview)) _historyPreview = null;
+        };
+        preview.Show();
+        preview.Activate();
     }
 
     private void UpdateHistoryChrome(IReadOnlyList<HistoryEntry> all)
@@ -295,14 +485,21 @@ public sealed partial class SettingsWindow
             ClipToBounds = true,
             Child = image,
             Cursor = Cursors.Hand,
-            ToolTip = "双击：重新标注；单击：选择；Ctrl+单击：多选"
+            ToolTip = "单击：预览；双击：重新标注；Ctrl+单击：多选"
         };
-        thumb.MouseLeftButtonUp += (_, ev) =>
+        thumb.PreviewMouseLeftButtonUp += (_, ev) =>
         {
             if (ev.ClickCount >= 2) return;
-            PickCard(e, toggle: Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
+            bool toggle = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
+            PickCard(e, toggle: toggle);
+            if (!toggle) ScheduleHistoryPreview(e);
         };
-        thumb.MouseLeftButtonDown += (_, ev) => { if (ev.ClickCount == 2) HistoryReplay(e); };
+        thumb.PreviewMouseLeftButtonDown += (_, ev) =>
+        {
+            if (ev.ClickCount != 2) return;
+            CancelHistoryPreviewTimer();
+            HistoryReplay(e);
+        };
 
         // 星标挂在缩略图右上角：收藏是这条记录自己的属性，不该去占底部动作那一排。
         var star = new Button
@@ -343,17 +540,11 @@ public sealed partial class SettingsWindow
         });
         info.Children.Add(detail);
 
-        var actions = new StackPanel
+        var actions = new Border
         {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Center,
+            Height = 28,
             Margin = new Thickness(0, 4, 0, 0)
         };
-        actions.Children.Add(IconAction("copy", "复制到剪贴板", () => HistoryCopy(e)));
-        actions.Children.Add(IconAction("nail", "钉到桌面", () => HistoryPin(e)));
-        actions.Children.Add(IconAction("edit", "再标注", () => HistoryReplay(e)));
-        actions.Children.Add(IconAction("save", "另存为", () => HistorySaveAs(e)));
-        actions.Children.Add(IconAction("trash", "删除", () => HistoryStore.Shared.Remove([e.Id]), danger: true));
 
         var body = new StackPanel();
         body.Children.Add(cover);
@@ -369,11 +560,52 @@ public sealed partial class SettingsWindow
             BorderBrush = Theme.Brush(SettingsTheme.CardBorder),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(5),
-            Child = body
+            Child = body,
+            Tag = e
         };
-        card.ContextMenu = HistoryMenu(e, path);
+        // 卡片菜单里也有图标和菜单项，132 张全提前建出来会白占一大块内存；
+        // 第一次右键时再建，菜单没打开过的卡片就只付一个空引用。
+        card.PreviewMouseRightButtonUp += (_, ev) =>
+        {
+            var menu = HistoryMenuForCard(card, e, path);
+            menu.PlacementTarget = card;
+            menu.IsOpen = true;
+            ev.Handled = true;
+        };
+        // 六枚图标按钮也有各自的 Path/Button 视觉；132 张全铺开时会白占一大截。
+        // 鼠标进入卡片时再建，离开就摘掉，卡片高度保持不变。
+        card.MouseEnter += (_, _) => EnsureHistoryActions(actions, e);
+        card.MouseLeave += (_, _) =>
+        {
+            if (!card.IsMouseOver) actions.Child = null;
+        };
         _historyCards[e.Id] = card;
         return card;
+    }
+
+    private void EnsureHistoryActions(Border host, HistoryEntry e)
+    {
+        if (host.Child != null) return;
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        actions.Children.Add(IconAction("zoom-in", "预览", () => OpenHistoryPreview(e)));
+        actions.Children.Add(IconAction("copy", "复制到剪贴板", () => HistoryCopy(e)));
+        actions.Children.Add(IconAction("nail", "钉到桌面", () => HistoryPin(e)));
+        actions.Children.Add(IconAction("edit", "再标注", () => HistoryReplay(e)));
+        actions.Children.Add(IconAction("save", "另存为", () => HistorySaveAs(e)));
+        actions.Children.Add(IconAction("trash", "删除", () => HistoryStore.Shared.Remove([e.Id]), danger: true));
+        host.Child = actions;
+    }
+
+    private ContextMenu HistoryMenuForCard(Border card, HistoryEntry entry, string path)
+    {
+        if (card.ContextMenu is { } existing) return existing;
+        var menu = HistoryMenu(entry, path);
+        card.ContextMenu = menu;
+        return menu;
     }
 
     /// <summary>卡片上的小图标：和工具栏同一套 Lucide 路径，按边长现缩放，不另画一份。</summary>
@@ -434,10 +666,10 @@ public sealed partial class SettingsWindow
         var btn = new Button
         {
             Content = Glyph(iconKey, danger ? SettingsTheme.Bad : Color.FromRgb(0x4A, 0x4A, 0x4A)),
-            Width = 28,
-            Height = 26,
+            Width = 24,
+            Height = 24,
             Padding = new Thickness(0),
-            Margin = new Thickness(1, 0, 1, 0),
+            Margin = new Thickness(0),
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Cursor = Cursors.Hand,
@@ -450,6 +682,7 @@ public sealed partial class SettingsWindow
 
     private void PickCard(HistoryEntry e, bool toggle)
     {
+        CancelHistoryPreviewTimer();
         if (toggle)
         {
             if (!_historySelected.Add(e.Id)) _historySelected.Remove(e.Id);
@@ -473,6 +706,7 @@ public sealed partial class SettingsWindow
 
     private void DeleteSelected()
     {
+        CancelHistoryPreviewTimer();
         int n = HistoryStore.Shared.Remove(_historySelected.ToArray());
         _historySelected.Clear();
         _status.Text = n > 0 ? $"已删除 {n} 张。" : "未能删除任何文件，文件可能正被其他程序占用。";
@@ -515,6 +749,7 @@ public sealed partial class SettingsWindow
 
     private void HistoryCopy(HistoryEntry e)
     {
+        CancelHistoryPreviewTimer();
         if (LoadForAction(e) is not BitmapSource image) return;
         var error = Exporter.TryCopyImage(image);
         _status.Text = error == null ? $"已复制 {e.Width}×{e.Height} 到剪贴板。" : $"复制失败：{error}";
@@ -522,6 +757,7 @@ public sealed partial class SettingsWindow
 
     private void HistoryPin(HistoryEntry e)
     {
+        CancelHistoryPreviewTimer();
         if (LoadForAction(e) is not BitmapSource image) return;
         if (Application.Current is not App app || app.Controller is not CaptureController controller)
         {
@@ -534,6 +770,7 @@ public sealed partial class SettingsWindow
 
     private void HistoryReplay(HistoryEntry e)
     {
+        CancelHistoryPreviewTimer();
         if (LoadForAction(e) is not BitmapSource image) return;
         if (Application.Current is not App app || app.Controller is not CaptureController controller)
         {
@@ -552,6 +789,7 @@ public sealed partial class SettingsWindow
 
     private void HistorySaveAs(HistoryEntry e)
     {
+        CancelHistoryPreviewTimer();
         if (LoadForAction(e) is not BitmapSource image) return;
         var path = Exporter.SaveDialog(image, App.Config, out var error);
         _status.Text = error != null ? $"保存失败：{error}"
@@ -565,11 +803,63 @@ public sealed partial class SettingsWindow
     /// 缩略图逐张在后台线程解码，解完回主线程填。200 张一次在界面上解会把整扇窗冻住，
     /// 所以这里只保证「卡片先摆出来、图陆续出现」；列表刷过一轮之后，旧的回执一律丢弃。
     /// </summary>
+    private void OnHistoryScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (!IsHistoryVisible) return;
+        UpdateHistoryThumbWindow();
+
+        // 滚到接近底部就把下一批卡片铺出来，不逼用户去点「加载更多」；
+        // 但只有真滚到那儿才付下一批卡片的钱。
+        if (e.ExtentHeight > 0 &&
+            e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 160 &&
+            _historyRenderedCount < _historyShown.Count)
+        {
+            RenderHistoryBatch();
+        }
+    }
+
+    /// <summary>
+    /// 只保留视口上下各一屏的缩略图：滚到历史深处时把已经离开视口的位图摘掉，
+    /// 这样 132 张历史全滚一遍也不会把所有缩略图都堆在内存里。
+    /// </summary>
+    private void UpdateHistoryThumbWindow()
+    {
+        if (!IsHistoryVisible || _historyScroll == null || _historyCards.Count == 0) return;
+
+        double top = _historyScroll.VerticalOffset - 180;
+        double bottom = _historyScroll.VerticalOffset + _historyScroll.ViewportHeight + 180;
+        var load = new List<HistoryEntry>();
+        foreach (var (id, card) in _historyCards)
+        {
+            if (card.Tag is not HistoryEntry entry) continue;
+            double y;
+            try
+            {
+                y = card.TranslatePoint(new Point(0, 0), _historyGrid).Y;
+            }
+            catch
+            {
+                y = 0;
+            }
+            bool visible = y + card.ActualHeight >= top && y <= bottom;
+            if (_historyThumbs.TryGetValue(id, out var image) is false) continue;
+            if (!visible)
+            {
+                image.Source = null;
+                continue;
+            }
+            if (image.Source == null) load.Add(entry);
+        }
+
+        if (load.Count > 0) _ = LoadThumbsAsync(_historyLoadSeq, load);
+    }
+
     private async System.Threading.Tasks.Task LoadThumbsAsync(int seq, System.Collections.Generic.List<HistoryEntry> entries)
     {
         foreach (var e in entries)
         {
-            if (seq != _historyLoadSeq) return;
+            if (seq != _historyLoadSeq || !IsHistoryVisible) return;
+            if (_historyThumbs.TryGetValue(e.Id, out var existing) && existing.Source != null) continue;
             var bitmap = await System.Threading.Tasks.Task.Run(() => HistoryStore.Shared.Thumbnail(e));
             if (seq != _historyLoadSeq || bitmap == null) continue;
             if (_historyThumbs.TryGetValue(e.Id, out var image)) image.Source = bitmap;
@@ -579,10 +869,16 @@ public sealed partial class SettingsWindow
     // ---------- 自检钩子：这一页的动作得能在不摸鼠标的前提下点一遍 ----------
 
     internal int HistoryCardCount => _historyShown.Count;
+    internal int HistoryVisualCardCountForTest => _historyCards.Count;
     internal int HistorySelectedCount => _historySelected.Count;
     internal string HistoryStatusForTest => _status.Text;
     internal string HistoryCountTextForTest => _historyCount.Text;
     internal bool HistoryShowsEmptyNote => _historyGrid.Children.Count > 0 && _historyGrid.Children[0] is TextBlock;
+    internal int HistoryRefreshCountForTest => _historyRefreshCount;
+    internal int HistoryThumbSourceCountForTest => _historyThumbs.Values.Count(image => image.Source != null);
+    internal bool HistoryPreviewOpenForTest => _historyPreview is { IsVisible: true };
+    internal double HistoryPreviewZoomForTest => _historyPreview?.ZoomForTest ?? 0;
+    internal Window? HistoryPreviewWindowForTest => _historyPreview;
 
     internal void HistorySearchForTest(string text)
     {
@@ -605,10 +901,14 @@ public sealed partial class SettingsWindow
     internal void HistoryPickForTest(int index, bool toggle) => PickCard(_historyShown[index], toggle);
 
     /// <summary>自检用：把某张卡片真实的右键菜单取出来（不另建一份，免得测的和用的不是同一个）。</summary>
-    internal ContextMenu? CardMenuForTest(int index) =>
-        index < _historyShown.Count && _historyCards.TryGetValue(_historyShown[index].Id, out var card)
-            ? card.ContextMenu
+    internal ContextMenu? CardMenuForTest(int index)
+    {
+        if (index >= _historyShown.Count) return null;
+        var entry = _historyShown[index];
+        return _historyCards.TryGetValue(entry.Id, out var card)
+            ? HistoryMenuForCard(card, entry, HistoryStore.Shared.FullPathOf(entry))
             : null;
+    }
 
     /// <summary>按名字点卡片底部那个动作，返回界面当时说的那句回执。</summary>
     internal string HistoryDoForTest(string action, int index)
@@ -626,4 +926,10 @@ public sealed partial class SettingsWindow
         }
         return _status.Text;
     }
+
+    internal void HistoryPreviewForTest(int index) => OpenHistoryPreview(_historyShown[index]);
+    internal void HistoryPreviewZoomInForTest() => _historyPreview?.ZoomInForTest();
+    internal void HistoryPreviewZoomOutForTest() => _historyPreview?.ZoomOutForTest();
+    internal void HistoryPreviewFitForTest() => _historyPreview?.FitForTest();
+    internal void HistoryPreviewCloseForTest() => _historyPreview?.Close();
 }

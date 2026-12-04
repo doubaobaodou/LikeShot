@@ -27,8 +27,15 @@ public sealed class HistoryStore
     public const string SourcePin = "钉图";
     public const string SourceReplay = "再标注";
 
-    /// <summary>缩略图长边像素：设置页的卡片 240 宽，175% 缩放下正好不糊。</summary>
-    private const int ThumbEdge = 420;
+    /// <summary>
+    /// 缩略图长边像素：设置页卡片 160 DIP，按 200% 缩放也只需要 320 像素。
+    /// 以前给到 420，132 张历史图仅缩略图就要占几十 MB；降到 320 后界面看不出差别，
+    /// 但历史页的内存峰值明显更低。
+    /// </summary>
+    private const int ThumbEdge = 320;
+
+    /// <summary>预览图最多解码多少像素；超长截图按比例缩到这条线，避免一次预览吃掉上百 MB。</summary>
+    private const int PreviewPixelBudget = 10_000_000;
 
     private static readonly object Gate = new();
     private static HistoryStore? _shared;
@@ -36,6 +43,7 @@ public sealed class HistoryStore
     private readonly string _root;
     private readonly List<HistoryEntry> _items = [];
     private readonly Dictionary<string, BitmapSource> _thumbCache = new();
+    private int _version;
     private bool _loaded;
 
     public HistoryStore(string root) => _root = root;
@@ -83,6 +91,15 @@ public sealed class HistoryStore
                 return _items.ToArray();
             }
         }
+    }
+
+    /// <summary>
+    /// 库内容版本号。设置页靠它判断「这次切回来要不要重建卡片」，
+    /// 页面来回切但库没变时就不重复解码缩略图、不重复造一整页控件。
+    /// </summary>
+    public int Version
+    {
+        get { lock (Gate) return _version; }
     }
 
     private void EnsureLoaded()
@@ -148,6 +165,7 @@ public sealed class HistoryStore
                 var entry = new HistoryEntry(id, relFile, relThumb, now,
                     image.PixelWidth, image.PixelHeight, bytes, source, false);
                 _items.Insert(0, entry);
+                _version++;
                 PruneLocked(App.Config.HistoryLimit);
                 SaveIndex();
                 Log.Write($"历史入库 {id} {entry.Width}x{entry.Height} {bytes}B 来源={source}");
@@ -247,6 +265,7 @@ public sealed class HistoryStore
     private void DeleteLocked(HistoryEntry e)
     {
         _items.Remove(e);
+        _version++;
         _thumbCache.Remove(e.Id);
         TryDeleteFile(FullPathOf(e));
         TryDeleteFile(ThumbPathOf(e));
@@ -273,7 +292,9 @@ public sealed class HistoryStore
             EnsureLoaded();
             int index = _items.FindIndex(e => e.Id == id);
             if (index < 0) return false;
+            if (_items[index].Favorite == favorite) return true;
             _items[index] = _items[index] with { Favorite = favorite };
+            _version++;
             SaveIndex();
             RaiseChanged();
             return true;
@@ -352,6 +373,19 @@ public sealed class HistoryStore
 
     /// <summary>原图。复制、另存、再标注都从这里取。</summary>
     public BitmapSource? LoadFull(HistoryEntry e) => Decode(FullPathOf(e), 0);
+
+    /// <summary>
+    /// 预览用的大图：普通截图直接读原图；超长截图按 10MP 预算等比缩，
+    /// 否则一张 3200×23938 的长图光预览就要占两百多 MB。
+    /// </summary>
+    public BitmapSource? LoadPreview(HistoryEntry e)
+    {
+        long pixels = (long)e.Width * e.Height;
+        if (pixels <= PreviewPixelBudget) return LoadFull(e);
+        double factor = Math.Sqrt((double)PreviewPixelBudget / pixels);
+        int targetWidth = Math.Max(1, (int)Math.Round(e.Width * factor));
+        return Decode(FullPathOf(e), targetWidth);
+    }
 
     private static BitmapSource? Decode(string path, int decodeEdge)
     {

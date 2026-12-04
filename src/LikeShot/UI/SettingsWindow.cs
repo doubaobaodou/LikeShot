@@ -50,6 +50,8 @@ public sealed partial class SettingsWindow : Window
 
     private readonly List<NavItem> _navItems = [];
     private readonly List<FrameworkElement> _pages = [];
+    private readonly HashSet<int> _builtSections = [];
+    private (string Title, string Glyph, Func<UIElement> Build, bool WrapScroll)[] _sections = [];
 
     internal const int AboutSectionIndex = 6;
 
@@ -88,6 +90,8 @@ public sealed partial class SettingsWindow : Window
         LoadWindowIcon();
 
         BuildLayout();
+
+        Closed += (_, _) => OnWindowClosed();
 
         _chord.ChordChanged += (_, _) => { RefreshChordHint(); MarkDirty(); };
         _yieldNames.TextChanged += (_, _) => { RefreshChordHint(); MarkDirty(); };
@@ -293,9 +297,10 @@ public sealed partial class SettingsWindow : Window
             ("启动", "\uE7E8", BuildStartupPage, true),
             ("关于", "\uE946", BuildAboutPage, true),
         };
+        _sections = sections;
 
         var nav = new StackPanel { Margin = new Thickness(8, 10, 8, 8) };
-        var content = new Grid();
+        var content = new Grid { ClipToBounds = true };
 
         for (int i = 0; i < sections.Length; i++)
         {
@@ -305,16 +310,9 @@ public sealed partial class SettingsWindow : Window
             nav.Children.Add(item);
             _navItems.Add(item);
 
-            var page = sections[i].Build();
-            FrameworkElement host = sections[i].WrapScroll
-                ? new ScrollViewer
-                {
-                    Content = page,
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
-                }
-                : page as FrameworkElement ?? new Border { Child = page };
-            host.Visibility = Visibility.Collapsed;
+            // 页面内容首次点进去时再建。设置窗口一打开就把七页控件全铺出来，
+            // 其中「启动」「关于」还要各自查系统状态，纯属替没打开的页面付内存。
+            var host = new Border { Visibility = Visibility.Collapsed };
             content.Children.Add(host);
             _pages.Add(host);
         }
@@ -373,16 +371,57 @@ public sealed partial class SettingsWindow : Window
         Content = root;
     }
 
+    private void EnsurePageBuilt(int index)
+    {
+        if (index < 0 || index >= _sections.Length || _builtSections.Contains(index)) return;
+        var section = _sections[index];
+        var page = section.Build();
+        FrameworkElement hostContent = section.WrapScroll
+            ? new ScrollViewer
+            {
+                Content = page,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            }
+            : page as FrameworkElement ?? new Border { Child = page };
+        if (_pages[index] is Border host) host.Child = hostContent;
+        _builtSections.Add(index);
+        if (index == AboutSectionIndex) RefreshUpdateUi();
+    }
+
     private void SwitchSection(int index)
     {
-        for (int i = 0; i < _navItems.Count; i++)
+        if (index < 0 || index >= _pages.Count) return;
+
+        EnsurePageBuilt(index);
+        int previous = _currentSection;
+        if (previous == index)
         {
-            _navItems[i].Selected = i == index;
-            _pages[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
+            UpdateNavSelection(index);
+            if (_pageTransitionActive) FinishPageTransition(runCleanup: true);
+            OnPageShown(index);
+            return;
         }
 
-        // 每次进历史页都重读一遍库：截图刚存进去的、另一个窗口删掉的，都要在这儿对得上。
-        if (index == HistorySectionIndex) RefreshHistory();
+        // 连续点导航时，先把上一段过渡收干净，再从当前页开始下一段。
+        if (_pageTransitionActive) FinishPageTransition(runCleanup: true);
+
+        _currentSection = index;
+        UpdateNavSelection(index);
+
+        bool animate = previous >= 0 && previous < _pages.Count && IsLoaded && PageAnimationsEnabled;
+        if (!animate)
+        {
+            OnPageLeaveBegin(previous);
+            ShowPageImmediate(index);
+            OnPageLeaveEnd(previous);
+            OnPageShown(index);
+            return;
+        }
+
+        OnPageLeaveBegin(previous);
+        BeginPageTransition(previous, index);
+        OnPageShown(index);
     }
 
     private UIElement BuildHotkeyPage()
