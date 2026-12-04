@@ -2256,6 +2256,12 @@ public static class SelfTest
             Expect("关于页要写出当前版本号", win.AboutVersionForTest.Contains(versionText));
             Expect("关于页得有「检查更新」可点", win.CheckButtonEnabledForTest);
             Expect("没查到新版时不该露出「下载并安装」", !win.InstallButtonVisibleForTest);
+            // 切页控件丢失回归（0.1.43）：旧页收尾时不能把新页刚接管的输入框/开关一起摘掉。
+            Expect("切到关于页后，版本行还要挂在当前页面上", win.AboutPageVisualAttachedForTest);
+            win.SelectSection(0);
+            Expect("从关于页切回快捷键页，组合键框还在页面上", win.HotkeyPageVisualAttachedForTest);
+            win.SelectSection(1);
+            Expect("切到保存页，保存目录框还在页面上", win.SavePageVisualAttachedForTest);
             log.AppendLine($"GitHub 链接：目标={win.GithubLinkTargetForTest}");
             Expect("关于页的 GitHub 链接要指向项目仓库", win.GithubLinkTargetForTest == LikeShot.Shell.UpdateChecker.RepoUrl);
 
@@ -2337,6 +2343,16 @@ public static class SelfTest
         App.OpenSettings(section);
         var window = System.Windows.Application.Current.Windows.OfType<LikeShot.UI.SettingsWindow>().FirstOrDefault();
         window?.RaiseTopmostForTest();
+
+        // 取证用：把所有页真实切一遍，专门看 0.1.43 修复的「切页后控件只剩一帧」。
+        if (args.Contains("--cyclesections") && window != null)
+        {
+            foreach (int index in new[] { 1, 2, 3, 4, 5, 6, 0 })
+            {
+                window.SelectSection(index);
+                await Task.Delay(420);
+            }
+        }
 
         if (!args.Contains("--shot")) return;
         await Task.Delay(2500);   // 等缩略图逐张解完、版式落定

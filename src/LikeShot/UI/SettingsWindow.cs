@@ -215,6 +215,11 @@ public sealed partial class SettingsWindow : Window
     internal bool CheckButtonEnabledForTest => _checkButton?.IsEnabled == true;
     internal bool InstallButtonVisibleForTest => _installButton?.Visibility == Visibility.Visible;
     internal string? GithubLinkTargetForTest => _githubLink?.Tag as string;
+    internal bool AboutPageVisualAttachedForTest => PageContainsForTest(AboutSectionIndex, _aboutVersion);
+    internal bool HotkeyPageVisualAttachedForTest => PageContainsForTest(0, _chord);
+    internal bool SavePageVisualAttachedForTest => PageContainsForTest(1, _saveDir);
+    internal bool PageContainsForTest(int index, FrameworkElement control) =>
+        index >= 0 && index < _pages.Count && IsDescendantOf(control, _pages[index]);
     internal bool AutoCheckForTest { get => _checkUpdates.IsChecked == true; set => _checkUpdates.IsChecked = value; }
     internal void PickForTest(string format, int poll, int notches)
     {

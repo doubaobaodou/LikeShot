@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -289,9 +290,10 @@ public sealed partial class SettingsWindow
         if (index == _currentSection || _pages[index].Visibility == Visibility.Visible) return;
         if (_pages[index] is Border host)
         {
-            // 页面里有些控件是字段，下次重建还要接着用；先把它们从旧树上摘下来，
-            // 再深拆页面，否则会把组合键框、档位按钮的内部子树一起清空。
-            DetachReusablePageControls();
+            // 只摘这一页里的字段控件。字段会被新页面“接管”，如果这里不看归属、
+            // 把全局字段统统从父级摘掉，就会把刚建好的当前页输入框/开关一起摘掉，
+            // 表现就是切页后只闪一帧，控件全没了。
+            DetachReusablePageControls(host);
             DetachVisual(host.Child);
             host.Child = null;
             _builtSections.Remove(index);
@@ -308,25 +310,54 @@ public sealed partial class SettingsWindow
 
     private void DetachReusablePageControls()
     {
-        DetachFromParent(_chord);
-        DetachFromParent(_yieldNames);
-        DetachFromParent(_saveDir);
-        DetachFromParent(_fileName);
-        DetachFromParent(_chordHint);
-        DetachFromParent(_magnifier);
-        DetachFromParent(_copyAfterSave);
-        DetachFromParent(_autoStart);
-        DetachFromParent(_checkUpdates);
-        DetachFromParent(_format.Host);
-        DetachFromParent(_poll.Host);
-        DetachFromParent(_notches.Host);
-        DetachFromParent(_captureTheme.Host);
-        DetachFromParent(_aboutVersion);
-        DetachFromParent(_updateStatus);
-        DetachFromParent(_checkButton);
-        DetachFromParent(_installButton);
-        DetachFromParent(_releasePageButton);
-        DetachFromParent(_githubLink);
+        foreach (var control in ReusablePageControls()) DetachFromParent(control);
+    }
+
+    /// <summary>
+    /// 只把还挂在这一页上的字段控件摘下来。切页时字段会被新页面自动接管，
+    /// 不能因为旧页收尾就把新页上的输入框、开关一起摘掉。
+    /// </summary>
+    private void DetachReusablePageControls(DependencyObject page)
+    {
+        foreach (var control in ReusablePageControls())
+        {
+            if (IsDescendantOf(control, page)) DetachFromParent(control);
+        }
+    }
+
+    private IEnumerable<FrameworkElement?> ReusablePageControls()
+    {
+        yield return _chord;
+        yield return _yieldNames;
+        yield return _saveDir;
+        yield return _fileName;
+        yield return _chordHint;
+        yield return _magnifier;
+        yield return _copyAfterSave;
+        yield return _autoStart;
+        yield return _checkUpdates;
+        yield return _format.Host;
+        yield return _poll.Host;
+        yield return _notches.Host;
+        yield return _captureTheme.Host;
+        yield return _aboutVersion;
+        yield return _updateStatus;
+        yield return _checkButton;
+        yield return _installButton;
+        yield return _releasePageButton;
+        yield return _githubLink;
+    }
+
+    private static bool IsDescendantOf(DependencyObject? node, DependencyObject ancestor)
+    {
+        while (node != null)
+        {
+            if (ReferenceEquals(node, ancestor)) return true;
+            node = (node is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(node)
+                : null) ?? LogicalTreeHelper.GetParent(node);
+        }
+        return false;
     }
 
     private static void DetachFromParent(FrameworkElement? control)
